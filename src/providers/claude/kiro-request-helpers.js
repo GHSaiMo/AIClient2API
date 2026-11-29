@@ -235,7 +235,7 @@ function normalizeContextLength(value) {
     return Number.isFinite(numericValue) && numericValue > 0 ? numericValue : null;
 }
 
-function findCustomModelConfigForModel(model, config = {}) {
+export function findCustomModelConfigForModel(model, config = {}) {
     const targetModel = typeof model === 'string'
         ? model.replace(/^[^:]+:/, '')
         : '';

@@ -40,6 +40,7 @@ import {
     acquireKiroRequestSlot,
     normalizeKiroToolInput,
     MODEL_CONTEXT_TOKENS,
+    findCustomModelConfigForModel,
     getContextTokensForModel,
     FULL_MODEL_MAPPING
 } from './kiro-request-helpers.js';
@@ -53,10 +54,15 @@ const KIRO_MODELS = getProviderModels(MODEL_PROVIDER.KIRO_API);
 const MODEL_MAPPING = Object.fromEntries(
     Object.entries(FULL_MODEL_MAPPING).filter(([key]) => KIRO_MODELS.includes(key))
 );
+const RESOLVED_KIRO_MODELS = new Set(Object.values(MODEL_MAPPING));
 
 function resolveKiroModel(model, config = {}) {
     if (MODEL_MAPPING[model]) {
         return MODEL_MAPPING[model];
+    }
+
+    if (RESOLVED_KIRO_MODELS.has(model)) {
+        return model;
     }
 
     if (findCustomModelConfigForModel(model, config)) {
