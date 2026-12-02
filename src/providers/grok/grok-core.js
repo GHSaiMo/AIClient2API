@@ -7,11 +7,163 @@ import { MODEL_PROTOCOL_PREFIX, isRetryableNetworkError, getRetryAfterMs, normal
 import { configureUndiciTLSSidecar, isTLSSidecarEnabledForProvider } from '../../utils/proxy-utils.js';
 import { MODEL_PROVIDER } from '../../utils/common.js';
 import { ConverterFactory } from '../../converters/ConverterFactory.js';
-import * as readline from 'readline';
+import requestContext from '../../utils/context.js';
 import { getProviderPoolManager } from '../../services/service-manager.js';
 import { ImagineWebSocketService } from './ws-imagine.js';
 import { sanitizeGrokTools } from './grok-tool-sanitizer.js';
 import { refreshGrokToken } from './grok-token-refresher.js';
+
+const DEFAULT_GROK_STREAM_IDLE_TIMEOUT_MS = 90000;
+const DEFAULT_GROK_APP_CHAT_TIMEOUT_MS = 180000;
+
+function isGrokClientAbort(error) {
+    return Boolean(error?.isClientAbort || requestContext.get('upstreamAbortSignal')?.aborted);
+}
+
+/**
+ * 带单帧空闲超时与客户端断连感知的行流迭代器。
+ * 避免在 Bun + Readable.fromWeb 下 AbortSignal.timeout 被静默吞掉为 EOF，
+ * 也避免 app_chat 上游流挂死时无限期占用连接。
+ */
+async function* iterateStreamLinesWithTimeout(stream, { idleTimeoutMs = DEFAULT_GROK_STREAM_IDLE_TIMEOUT_MS, signal = null, onIdleTimeout = null } = {}) {
+    if (!stream) return;
+    const effectiveIdleMs = Number(idleTimeoutMs) > 0 ? Number(idleTimeoutMs) : 0;
+    const iterator = stream[Symbol.asyncIterator]();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let idleTimer = null;
+    let abortReject = null;
+
+    const clearIdle = () => {
+        if (idleTimer) {
+            clearTimeout(idleTimer);
+            idleTimer = null;
+        }
+    };
+
+    const destroyStream = (err) => {
+        try {
+            if (typeof stream.destroy === 'function') {
+                stream.destroy(err);
+            } else if (typeof stream.cancel === 'function') {
+                stream.cancel(err).catch?.(() => {});
+            }
+        } catch {
+            // ignore
+        }
+    };
+
+    const makeClientAbortError = () => {
+        const err = new Error('Grok app_chat stream aborted by client disconnect');
+        err.code = 'ECONNABORTED';
+        err.isClientAbort = true;
+        err.skipErrorCount = true;
+        return err;
+    };
+
+    const onAbort = () => {
+        const err = makeClientAbortError();
+        clearIdle();
+        destroyStream(err);
+        if (abortReject) {
+            const reject = abortReject;
+            abortReject = null;
+            reject(err);
+        }
+    };
+
+    if (signal) {
+        if (signal.aborted) {
+            throw makeClientAbortError();
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const readNext = () => {
+        if (signal?.aborted) {
+            return Promise.reject(makeClientAbortError());
+        }
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            const finishResolve = (val) => {
+                if (settled) return;
+                settled = true;
+                clearIdle();
+                abortReject = null;
+                resolve(val);
+            };
+            const finishReject = (err) => {
+                if (settled) return;
+                settled = true;
+                clearIdle();
+                abortReject = null;
+                reject(err);
+            };
+
+            abortReject = finishReject;
+
+            if (effectiveIdleMs > 0) {
+                idleTimer = setTimeout(() => {
+                    const err = new Error(`Grok app_chat stream idle timeout after ${effectiveIdleMs}ms without data`);
+                    err.code = 'ETIMEDOUT';
+                    err.status = 408;
+                    err.statusCode = 408;
+                    try { onIdleTimeout?.(err); } catch {}
+                    destroyStream(err);
+                    finishReject(err);
+                }, effectiveIdleMs);
+                idleTimer.unref?.();
+            }
+
+            iterator.next().then(finishResolve, (err) => {
+                if (signal?.aborted && err && typeof err === 'object') {
+                    err.isClientAbort = true;
+                    err.skipErrorCount = true;
+                }
+                finishReject(err);
+            });
+        });
+    };
+
+    try {
+        while (true) {
+            const { done, value } = await readNext();
+            if (done) break;
+            if (signal?.aborted) {
+                throw makeClientAbortError();
+            }
+            if (typeof value === 'string') {
+                buffer += value;
+            } else if (value instanceof Uint8Array || Buffer.isBuffer(value)) {
+                buffer += decoder.decode(value, { stream: true });
+            } else if (value != null) {
+                buffer += String(value);
+            }
+
+            let start = 0;
+            let newlineIndex;
+            while ((newlineIndex = buffer.indexOf('\n', start)) !== -1) {
+                yield buffer.substring(start, newlineIndex);
+                start = newlineIndex + 1;
+            }
+            if (start > 0) buffer = buffer.substring(start);
+        }
+
+        buffer += decoder.decode();
+        if (buffer.length > 0) {
+            yield buffer;
+        }
+    } finally {
+        clearIdle();
+        abortReject = null;
+        if (signal) {
+            try { signal.removeEventListener('abort', onAbort); } catch {}
+        }
+        if (typeof iterator.return === 'function') {
+            try { await iterator.return(); } catch {}
+        }
+    }
+}
 
 const CORE_MODEL_MAPPING = {
     'grok-4.1-mini': { name: 'grok-4-1-thinking-1129', mode: 'MODEL_MODE_GROK_4_1_MINI_THINKING', modeId: 'grok-4-1-mini' },
@@ -96,6 +248,19 @@ export class GrokApiService {
     }
 
     async classifyApiError(error, context = 'request') {
+        if (isGrokClientAbort(error)) {
+            error.isClientAbort = true;
+            error.skipErrorCount = true;
+            return {
+                status: 0,
+                errorCode: 'ECONNABORTED',
+                errorMessage: error.message || 'Client disconnected prematurely',
+                isNetworkError: false,
+                isDefinitiveAuthFailure: false,
+                isClientAbort: true
+            };
+        }
+
         let status = error.response?.status;
         const errorCode = error.code;
         const originalErrorMessage = error.message || '';
@@ -1004,6 +1169,11 @@ export class GrokApiService {
                 }
             }
         } catch (error) {
+            if (isGrokClientAbort(error)) {
+                error.isClientAbort = true;
+                error.skipErrorCount = true;
+                throw error;
+            }
             // 如果已经采集到了图片或视频，则不抛出异常，而是返回已有的结果
             if (collected.cardAttachments.length > 0 || collected.generatedImageUrls.length > 0 || collected.finalVideoUrl) {
                 logger.warn(`[Grok] Error during collection, but partial results exist. Returning what we have: ${error.message}`);
@@ -1126,6 +1296,11 @@ export class GrokApiService {
                         return this._mergeCollectedResults(results);
                     }
                 } catch (wsError) {
+                    if (isGrokClientAbort(wsError)) {
+                        wsError.isClientAbort = true;
+                        wsError.skipErrorCount = true;
+                        throw wsError;
+                    }
                     await this.classifyApiError(wsError, 'ws');
                     if (wsError.isQuotaExhausted || isQuotaExhaustedError(wsError)) {
                         logger.warn(`[Grok] Initial WS generation failed due to quota exhaustion; escalating to switch credentials: ${wsError.message}`);
@@ -1158,6 +1333,11 @@ export class GrokApiService {
                 collected = this._mergeCollectedResults(results);
             }
         } catch (error) {
+            if (isGrokClientAbort(error)) {
+                error.isClientAbort = true;
+                error.skipErrorCount = true;
+                throw error;
+            }
             // 只有此前从未尝试过 WS 的图片请求，才在 app_chat 失败后尝试一次 ws_imagine 兜底（彻底切断 WS 循环）
             if (isImagine && !hasImageInputs && !modelLower.includes('video') && !wsAttempted && !requestBody._skipWs) {
                 logger.warn(`[Grok] app_chat image generation failed, trying ws_imagine fallback: ${error.message}`);
@@ -1579,6 +1759,11 @@ export class GrokApiService {
                 yield* this._generateContentStreamWS(model, requestBody);
                 return;
             } catch (wsError) {
+                if (isGrokClientAbort(wsError)) {
+                    wsError.isClientAbort = true;
+                    wsError.skipErrorCount = true;
+                    throw wsError;
+                }
                 logger.warn(`[Grok] Initial WS stream failed, falling back to app_chat once: ${wsError.message}`);
                 requestBody._skipWs = true;
                 // 失败后继续向下执行传统的 app_chat 逻辑
@@ -1605,6 +1790,45 @@ export class GrokApiService {
         const isVideo = modelLower.includes('video');
         const headers = isVideo ? this.buildVideoHeaders() : this.buildHeaders();
 
+        const upstreamAbortSignal = requestContext.get('upstreamAbortSignal') || null;
+        if (upstreamAbortSignal?.aborted) {
+            const abortErr = new Error('Grok app_chat stream aborted by client disconnect');
+            abortErr.code = 'ECONNABORTED';
+            abortErr.isClientAbort = true;
+            abortErr.skipErrorCount = true;
+            throw abortErr;
+        }
+
+        const configuredIdleTimeoutMs = Number(this.config.GROK_STREAM_IDLE_TIMEOUT_MS);
+        const streamIdleTimeoutMs = Number.isFinite(configuredIdleTimeoutMs) && configuredIdleTimeoutMs > 0
+            ? configuredIdleTimeoutMs
+            : DEFAULT_GROK_STREAM_IDLE_TIMEOUT_MS;
+        const configuredTotalTimeoutMs = Number(this.config.GROK_APP_CHAT_TIMEOUT_MS);
+        const appChatTimeoutMs = Number.isFinite(configuredTotalTimeoutMs) && configuredTotalTimeoutMs > 0
+            ? configuredTotalTimeoutMs
+            : Math.max(DEFAULT_GROK_APP_CHAT_TIMEOUT_MS, streamIdleTimeoutMs);
+
+        const reqAbortController = new AbortController();
+        let didTotalTimeout = false;
+        let didIdleTimeout = false;
+        const onUpstreamAbort = () => {
+            if (!reqAbortController.signal.aborted) {
+                reqAbortController.abort(upstreamAbortSignal?.reason || new Error('Client disconnected prematurely'));
+            }
+        };
+        if (upstreamAbortSignal) {
+            upstreamAbortSignal.addEventListener('abort', onUpstreamAbort, { once: true });
+        }
+        const totalTimeoutTimer = setTimeout(() => {
+            didTotalTimeout = true;
+            if (!reqAbortController.signal.aborted) {
+                const err = new Error(`Grok app_chat total timeout after ${appChatTimeoutMs}ms`);
+                err.code = 'ETIMEDOUT';
+                reqAbortController.abort(err);
+            }
+        }, appChatTimeoutMs);
+        totalTimeoutTimer.unref?.();
+
         try {
             const response = await this._request({
                 method: 'post',
@@ -1612,15 +1836,26 @@ export class GrokApiService {
                 headers,
                 data: payload,
                 responseType: 'stream',
-                timeout: 60000,
+                timeout: appChatTimeoutMs,
+                signal: reqAbortController.signal,
                 maxRedirects: 0
             });
-            const rl = readline.createInterface({ input: response.data, terminal: false });
             const fallbackResponseId = uuidv4();
             let lastResponseId = fallbackResponseId;
             let grokStreamUsagePayloadAttached = false;
 
-            for await (const line of rl) {
+            const lineStream = iterateStreamLinesWithTimeout(response.data, {
+                idleTimeoutMs: streamIdleTimeoutMs,
+                signal: upstreamAbortSignal,
+                onIdleTimeout: (err) => {
+                    didIdleTimeout = true;
+                    if (!reqAbortController.signal.aborted) {
+                        reqAbortController.abort(err);
+                    }
+                }
+            });
+
+            for await (const line of lineStream) {
                 const trimmed = line.trim();
                 if (!trimmed || trimmed.startsWith(':')) continue;
                 let dataStr = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed;
@@ -1716,6 +1951,20 @@ export class GrokApiService {
                     yield json;
                 } catch (e) {}
             }
+            if (upstreamAbortSignal?.aborted) {
+                const abortErr = new Error('Grok app_chat stream aborted by client disconnect');
+                abortErr.code = 'ECONNABORTED';
+                abortErr.isClientAbort = true;
+                abortErr.skipErrorCount = true;
+                throw abortErr;
+            }
+            if (didTotalTimeout) {
+                const timeoutErr = new Error(`Grok app_chat total timeout after ${appChatTimeoutMs}ms`);
+                timeoutErr.code = 'ETIMEDOUT';
+                timeoutErr.status = 408;
+                timeoutErr.statusCode = 408;
+                throw timeoutErr;
+            }
             if ((process.env.GROK_LOG_LAST_CHUNK === '1' || /^true$/i.test(process.env.GROK_LOG_LAST_CHUNK || '')) && this._grokLastStreamJsonForDebug) {
                 try {
                     const s = JSON.stringify(this._grokLastStreamJsonForDebug);
@@ -1729,8 +1978,21 @@ export class GrokApiService {
             attachGrokUsageEstimatePayload(doneResult, requestBody);
             yield { result: doneResult };
         } catch (error) {
+            const actualClientAbort = Boolean(upstreamAbortSignal?.aborted);
+            if ((didTotalTimeout || didIdleTimeout) && !actualClientAbort) {
+                error.code = 'ETIMEDOUT';
+                error.status = 408;
+                error.statusCode = 408;
+                error.isClientAbort = false;
+                error.skipErrorCount = false;
+            }
+            if (actualClientAbort || error?.isClientAbort) {
+                error.isClientAbort = true;
+                error.skipErrorCount = true;
+                throw error;
+            }
             const { status, errorCode, errorMessage, isNetworkError } = await this.classifyApiError(error, 'stream');
-            const canRetryInRequest = !hasYieldedData && retryCount < maxRetries;
+            const canRetryInRequest = !hasYieldedData && !didTotalTimeout && !didIdleTimeout && retryCount < maxRetries;
 
             // 只有此前从未尝试过 WS 的图片生成请求，才在 app_chat 失败后尝试一次 ws_imagine 兜底（严格单向，杜绝循环）
             const isImagineImage = (modelLower.includes('imagine') || modelLower.includes('edit')) && !modelLower.includes('video');
@@ -1740,6 +2002,11 @@ export class GrokApiService {
                     yield* this._generateContentStreamWS(model, requestBody);
                     return;
                 } catch (wsError) {
+                    if (isGrokClientAbort(wsError)) {
+                        wsError.isClientAbort = true;
+                        wsError.skipErrorCount = true;
+                        throw wsError;
+                    }
                     logger.error(`[Grok] ws_imagine fallback also failed: ${wsError.message}`);
                 }
             }
@@ -1799,6 +2066,11 @@ export class GrokApiService {
             }
 
             throw error;
+        } finally {
+            clearTimeout(totalTimeoutTimer);
+            if (upstreamAbortSignal) {
+                try { upstreamAbortSignal.removeEventListener('abort', onUpstreamAbort); } catch {}
+            }
         }
     }
 

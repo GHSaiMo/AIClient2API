@@ -188,7 +188,68 @@ export class ChatGPTWebService {
     }
 
     _canRefresh() {
-        return Boolean(this.refreshTokenValue || this.cookieHeader || process.platform === 'darwin');
+        return Boolean(
+            this.refreshTokenValue ||
+            this.cookieHeader ||
+            process.platform === 'darwin' ||
+            process.platform === 'linux' ||
+            this.config.MAC_COOKIE_BRIDGE_URL ||
+            process.env.MAC_COOKIE_BRIDGE_URL
+        );
+    }
+
+    async _pullFreshBrowserCookies() {
+        const preferredBrowser = this.config.browser || 'ego';
+        const preferredProfile = this.config.profile || 'Profile 4';
+
+        const bridgeBaseUrl = String(
+            this.config.MAC_COOKIE_BRIDGE_URL ||
+            process.env.MAC_COOKIE_BRIDGE_URL ||
+            (process.platform === 'linux' ? 'http://192.168.50.9:7899' : '')
+        ).trim().replace(/\/+$/, '');
+
+        if (bridgeBaseUrl) {
+            try {
+                const params = new URLSearchParams({
+                    browser: preferredBrowser,
+                    profile: preferredProfile,
+                });
+                const queryUrl = `${bridgeBaseUrl}/api/chatgpt-cookies?${params.toString()}`;
+                logger.info(`[ChatGPT Web] Pulling fresh browser cookies from Mac bridge at ${bridgeBaseUrl} (${preferredBrowser}/${preferredProfile})...`);
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), 15000);
+                try {
+                    const res = await fetch(queryUrl, { signal: controller.signal });
+                    if (res.ok) {
+                        const data = await res.json();
+                        if (data?.ok && data.cookie_header) {
+                            logger.info(`[ChatGPT Web] Pulled fresh cookies from Mac bridge (${data.source || `${preferredBrowser}/${preferredProfile}`})`);
+                            return data.cookie_header;
+                        }
+                        logger.warn(`[ChatGPT Web] Mac bridge returned no ChatGPT cookie: ${data?.error || 'not found'}`);
+                    } else {
+                        logger.warn(`[ChatGPT Web] Mac bridge returned HTTP ${res.status} for /api/chatgpt-cookies`);
+                    }
+                } finally {
+                    clearTimeout(timer);
+                }
+            } catch (err) {
+                logger.warn(`[ChatGPT Web] Failed to pull cookies from Mac bridge: ${err.message}`);
+            }
+        }
+
+        if (process.platform === 'darwin') {
+            const extracted = extractChatGPTSessionCookies({
+                preferredBrowser,
+                preferredProfile,
+            });
+            if (extracted?.cookieHeader) {
+                logger.info(`[ChatGPT Web] Extracted fresh cookies from local browser (${extracted.source})`);
+                return extracted.cookieHeader;
+            }
+        }
+
+        return null;
     }
 
     _syncTokenMetadata() {
@@ -308,29 +369,46 @@ export class ChatGPTWebService {
                 return true;
             } catch (error) {
                 logger.warn(`[ChatGPT Web] OAuth token refresh failed (${error.message}); checking browser cookie fallback...`);
-                if (!this.cookieHeader && process.platform !== 'darwin') {
+                const hasCookieFallback = Boolean(
+                    this.cookieHeader ||
+                    process.platform === 'darwin' ||
+                    process.platform === 'linux' ||
+                    this.config.MAC_COOKIE_BRIDGE_URL ||
+                    process.env.MAC_COOKIE_BRIDGE_URL
+                );
+                if (!hasCookieFallback) {
                     throw error;
                 }
             }
         }
 
         let cookieHeader = this.cookieHeader;
-        if (!cookieHeader && process.platform === 'darwin') {
-            const extracted = extractChatGPTSessionCookies({
-                preferredBrowser: this.config.browser || 'ego',
-                preferredProfile: this.config.profile || 'Profile 4',
-            });
-            if (extracted?.cookieHeader) {
-                cookieHeader = extracted.cookieHeader;
+        let sessionInfo = null;
+        let initialError = null;
+
+        if (cookieHeader) {
+            try {
+                logger.info(`[ChatGPT Web] Refreshing session via ChatGPT Web cookies for ${this.email || this.uuid || 'default'}...`);
+                sessionInfo = await refreshSessionFromCookies(cookieHeader, this._getEffectiveConfig(), this.fp);
+            } catch (err) {
+                initialError = err;
+                logger.warn(`[ChatGPT Web] Stored cookie session refresh failed (${err.message}); attempting to pull fresh browser cookies...`);
             }
         }
 
-        if (!cookieHeader) {
-            throw new Error(`Cannot refresh token for ${this.email || this.uuid || 'default'}: refresh_token and cookie_header are both missing.`);
+        if (!sessionInfo) {
+            const freshCookieHeader = await this._pullFreshBrowserCookies();
+            if (freshCookieHeader && freshCookieHeader !== cookieHeader) {
+                cookieHeader = freshCookieHeader;
+                logger.info(`[ChatGPT Web] Exchanging freshly pulled browser cookies for ${this.email || this.uuid || 'default'}...`);
+                sessionInfo = await refreshSessionFromCookies(cookieHeader, this._getEffectiveConfig(), this.fp);
+            } else if (initialError) {
+                throw initialError;
+            } else {
+                throw new Error(`Cannot refresh token for ${this.email || this.uuid || 'default'}: refresh_token and fresh browser cookies are unavailable.`);
+            }
         }
 
-        logger.info(`[ChatGPT Web] Refreshing session via ChatGPT Web cookies for ${this.email || this.uuid || 'default'}...`);
-        const sessionInfo = await refreshSessionFromCookies(cookieHeader, this._getEffectiveConfig(), this.fp);
         this.accessToken = sessionInfo.access_token;
         this.cookieHeader = sessionInfo.cookie_header || cookieHeader;
         this.email = sessionInfo.email || this.email;

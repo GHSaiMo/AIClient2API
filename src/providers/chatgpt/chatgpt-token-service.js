@@ -186,6 +186,13 @@ export async function refreshSessionFromCookies(cookieHeader, configOrProxy = nu
 
     const updatedCookieHeader = mergeSetCookieHeaders(cookieHeader, response.headers?.['set-cookie']);
     const jwt = decodeJwtPayload(data.accessToken);
+    if (jwt.exp && isJwtExpiredOrNear(data.accessToken, 30)) {
+        const expIso = new Date(jwt.exp * 1000).toISOString();
+        const err = new Error(`ChatGPT Web /api/auth/session returned an expired accessToken (exp=${expIso}); browser cookies need refresh`);
+        err.isExpiredSessionCookie = true;
+        err.isDefinitiveAuthFailure = true;
+        throw err;
+    }
     const authClaims = jwt['https://api.openai.com/auth'] || {};
     const profileClaims = jwt['https://api.openai.com/profile'] || {};
 

@@ -518,6 +518,52 @@ describe('Phase 2: Grok Reasoning Replay & Tool Governance Suite', () => {
 
             streamSpy.mockRestore();
         });
+
+        it('GrokApiService generateContent should NOT fall back to app_chat when WS is aborted by client disconnect', async () => {
+            const { ImagineWebSocketService } = await import('../../src/providers/grok/ws-imagine.js');
+            const service = new GrokApiService({ GROK_COOKIE_TOKEN: 'test_token' });
+            const wsSpy = jest.spyOn(ImagineWebSocketService.prototype, 'stream').mockImplementation(async function* () {
+                const abortErr = new Error('Grok WS aborted by client disconnect');
+                abortErr.isClientAbort = true;
+                abortErr.skipErrorCount = true;
+                throw abortErr;
+            });
+            const chatSpy = jest.spyOn(service, '_generateAndCollect').mockResolvedValue({ responseId: 'should-not-run' });
+
+            await expect(service.generateContent('grok-imagine-image-2.0', {
+                messages: [{ role: 'user', content: 'draw a sunset' }],
+                n: 1
+            })).rejects.toMatchObject({ isClientAbort: true, skipErrorCount: true });
+
+            expect(chatSpy).not.toHaveBeenCalled();
+
+            wsSpy.mockRestore();
+            chatSpy.mockRestore();
+        });
+
+        it('GrokApiService generateContentStream should throw ETIMEDOUT when app_chat stream idles without data', async () => {
+            const { PassThrough } = await import('stream');
+            const service = new GrokApiService({
+                GROK_COOKIE_TOKEN: 'test_token',
+                GROK_STREAM_IDLE_TIMEOUT_MS: 80,
+                GROK_APP_CHAT_TIMEOUT_MS: 500,
+                REQUEST_MAX_RETRIES: 2
+            });
+
+            const hangingStream = new PassThrough();
+            const reqSpy = jest.spyOn(service, '_request').mockResolvedValue({ data: hangingStream });
+
+            const gen = service.generateContentStream('grok-4.20', {
+                messages: [{ role: 'user', content: 'hello' }],
+                _skipWs: true
+            });
+
+            await expect(gen.next()).rejects.toMatchObject({ code: 'ETIMEDOUT', status: 408 });
+            expect(reqSpy).toHaveBeenCalledTimes(1);
+
+            hangingStream.destroy();
+            reqSpy.mockRestore();
+        });
     });
 });
 

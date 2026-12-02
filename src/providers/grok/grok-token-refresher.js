@@ -184,46 +184,19 @@ export async function getEgoBrowserCookies(preferredProfile = null) {
 const MAC99_COOKIE_MARKER = '__GROK_MAC99_COOKIES__:';
 const MAC99_SSH_BIN = fs.existsSync('/usr/bin/ssh') ? '/usr/bin/ssh' : 'ssh';
 
-/**
- * 从远端 mac99 (192.168.50.99) 正在运行的 Ego Lite 浏览器通过 ego-browser CLI 提取 Grok Cookies
- * 使用非阻塞异步 SSH + 固定超时，并在 finally 中释放临时 taskSpace
- */
-export async function getMac99EgoBrowserCookies(options = {}) {
-    const identities = getLocalIdentities();
-    const host = String(options.host || process.env.GROK_MAC99_HOST || identities.grokMac99Host || 'mac99').trim();
-    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 7000;
-    if (!host) return null;
+function parseMac99MarkerJson(combinedOutput) {
+    const lines = String(combinedOutput || '').split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+        const idx = lines[i].indexOf(MAC99_COOKIE_MARKER);
+        if (idx !== -1) {
+            const jsonStr = lines[i].slice(idx + MAC99_COOKIE_MARKER.length).trim();
+            return JSON.parse(jsonStr);
+        }
+    }
+    return null;
+}
 
-    const remoteNodeScript = [
-        'const task = await taskSpace("grok-cookie-sync");',
-        'try {',
-        '  const page = task.page("p1");',
-        '  let cookies = [];',
-        '  try {',
-        '    const res = await page.cdp("Network.getCookies", { urls: ["https://grok.com", "https://accounts.x.ai", "https://x.ai"] });',
-        '    cookies = res?.cookies || [];',
-        '  } catch {}',
-        '  if (!cookies.some(c => c.name === "sso")) {',
-        '    try {',
-        '      const res = await task.cdp("Storage.getCookies", {});',
-        '      cookies = (res?.cookies || []).filter(c => /grok\\.com|x\\.ai/i.test(c.domain || ""));',
-        '    } catch {}',
-        '  }',
-        '  const out = {};',
-        '  for (const c of cookies) {',
-        '    if (c.name === "sso" || c.name === "sso-rw" || c.name === "cf_clearance") {',
-        '      out[c.name] = c.value;',
-        '    }',
-        '  }',
-        `  console.log(${JSON.stringify(MAC99_COOKIE_MARKER)} + JSON.stringify(out));`,
-        '} finally {',
-        '  await task.finish({ keep: [] }).catch(() => {});',
-        '}',
-        ''
-    ].join('\n');
-
-    const remoteCmd = 'export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"; ego-browser nodejs';
-
+function runMac99SshScript(host, remoteCmd, stdinScript, timeoutMs) {
     return new Promise((resolve) => {
         let stdout = '';
         let stderr = '';
@@ -250,54 +223,241 @@ export async function getMac99EgoBrowserCookies(options = {}) {
         );
 
         const timer = setTimeout(() => {
-            logger.warn(`[GrokRefresher] mac99 (${host}) ego lite cookie extraction timed out after ${timeoutMs}ms`);
             try { child.kill('SIGKILL'); } catch { /* ignore */ }
-            finish(null);
+            finish({ code: null, stdout, stderr, timedOut: true, spawnError: null });
         }, timeoutMs);
 
         child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
         child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
 
         child.on('error', (err) => {
-            logger.warn(`[GrokRefresher] Failed to spawn ssh for ${host}: ${err.message}`);
-            finish(null);
+            finish({ code: null, stdout, stderr, timedOut: false, spawnError: err });
         });
 
         child.on('close', (code) => {
-            try {
-                // ego-browser nodejs 在管道模式下可能将 console.log 输出到 stderr，合并双流提取带标记的 JSON
-                const combined = `${stdout}\n${stderr}`;
-                const lines = combined.split(/\r?\n/);
-                for (let i = lines.length - 1; i >= 0; i--) {
-                    const idx = lines[i].indexOf(MAC99_COOKIE_MARKER);
-                    if (idx !== -1) {
-                        const jsonStr = lines[i].slice(idx + MAC99_COOKIE_MARKER.length).trim();
-                        const parsed = JSON.parse(jsonStr);
-                        if (parsed && parsed.sso) {
-                            return finish(parsed);
-                        }
-                        break;
-                    }
-                }
-                if (code !== 0) {
-                    logger.warn(`[GrokRefresher] mac99 (${host}) ego lite extraction exited with code ${code}`);
-                }
-                finish(null);
-            } catch (err) {
-                logger.warn(`[GrokRefresher] Failed to parse mac99 (${host}) cookie payload: ${err.message}`);
-                finish(null);
-            }
+            finish({ code, stdout, stderr, timedOut: false, spawnError: null });
         });
 
         try {
-            child.stdin.write(remoteNodeScript);
+            child.stdin.write(stdinScript);
             child.stdin.end();
         } catch (err) {
-            logger.warn(`[GrokRefresher] Failed to write remote script to ${host}: ${err.message}`);
             try { child.kill('SIGKILL'); } catch { /* ignore */ }
-            finish(null);
+            finish({ code: null, stdout, stderr, timedOut: false, spawnError: err });
         }
     });
+}
+
+async function tryMac99SqliteKeychainCookies(host, preferredProfile, timeoutMs) {
+    const remoteSqliteScript = [
+        'const fs = require("fs");',
+        'const path = require("path");',
+        'const crypto = require("crypto");',
+        'const { execFileSync, execSync } = require("child_process");',
+        `const MARKER = ${JSON.stringify(MAC99_COOKIE_MARKER)};`,
+        `const preferredProfile = ${JSON.stringify(preferredProfile || '')};`,
+        'const emit = (obj) => console.log(MARKER + JSON.stringify(obj));',
+        'try {',
+        '  const egoBase = path.resolve(process.env.HOME || "", "Library/Application Support/Citro Labs/ego lite");',
+        '  if (!fs.existsSync(egoBase)) { emit({ __error: "no_ego_dir" }); process.exit(0); }',
+        '  const candidates = [];',
+        '  const pushProfile = (name) => {',
+        '    if (!name) return;',
+        '    const p = path.join(egoBase, name, "Cookies");',
+        '    if (fs.existsSync(p) && !candidates.includes(p)) candidates.push(p);',
+        '  };',
+        '  if (preferredProfile) pushProfile(preferredProfile);',
+        '  pushProfile("Profile 2");',
+        '  pushProfile("Default");',
+        '  for (const d of fs.readdirSync(egoBase, { withFileTypes: true })) {',
+        '    if (d.isDirectory() && d.name.startsWith("Profile")) pushProfile(d.name);',
+        '  }',
+        '  if (!candidates.length) { emit({ __error: "no_cookie_db" }); process.exit(0); }',
+        '  let password = "";',
+        '  try {',
+        '    const secOut = execSync(\'security find-generic-password -ga "ego" 2>&1\', { encoding: "utf8", timeout: 4000 });',
+        '    password = secOut.match(/password: "(.*)"/)?.[1] || "";',
+        '  } catch (err) {',
+        '    const msg = String(err.stdout || err.stderr || err.message || "").trim();',
+        '    emit({ __error: "keychain_locked", code: err.status ?? null, message: msg.slice(0, 300) });',
+        '    process.exit(0);',
+        '  }',
+        '  if (!password) { emit({ __error: "keychain_empty" }); process.exit(0); }',
+        '  const key = crypto.pbkdf2Sync(password, "saltysalt", 1003, 16, "sha1");',
+        '  const iv = Buffer.alloc(16, " ");',
+        '  const decryptVal = (hexVal) => {',
+        '    try {',
+        '      let buf = Buffer.from(hexVal, "hex");',
+        '      if (buf.subarray(0, 3).toString("utf8") === "v10") buf = buf.subarray(3);',
+        '      const decipher = crypto.createDecipheriv("aes-128-cbc", key, iv);',
+        '      const dec = Buffer.concat([decipher.update(buf), decipher.final()]);',
+        '      return (dec.length > 32 ? dec.subarray(32) : dec).toString("utf8");',
+        '    } catch { return ""; }',
+        '  };',
+        '  const pyQuery = [',
+        '    "import sys, sqlite3, shutil, json, os, tempfile",',
+        '    "src = sys.argv[1]",',
+        '    "tmp = os.path.join(tempfile.gettempdir(), f\\"mac99_grok_ck_{os.getpid()}.db\\")",',
+        '    "try:",',
+        '    "    shutil.copy2(src, tmp)",',
+        '    "    for ext in (\'-wal\', \'-shm\'):",',
+        '    "        if os.path.exists(src + ext): shutil.copy2(src + ext, tmp + ext)",',
+        '    "    conn = sqlite3.connect(tmp)",',
+        '    "    cur = conn.cursor()",',
+        '    "    cur.execute(\\"SELECT name, value, hex(encrypted_value) FROM cookies WHERE host_key LIKE \'%grok.com%\' AND name IN (\'sso\', \'sso-rw\', \'cf_clearance\') ORDER BY last_update_utc DESC\\")",',
+        '    "    rows = cur.fetchall()",',
+        '    "    conn.close()",',
+        '    "    print(json.dumps(rows))",',
+        '    "finally:",',
+        '    "    for p in (tmp, tmp + \'-wal\', tmp + \'-shm\'):",',
+        '    "        try: os.remove(p)",',
+        '    "        except OSError: pass"',
+        '  ].join("\\n");',
+        '  for (const dbPath of candidates) {',
+        '    let rows = [];',
+        '    try {',
+        '      const raw = execFileSync("python3", ["-c", pyQuery, dbPath], { encoding: "utf8", timeout: 4000 });',
+        '      rows = JSON.parse(raw.trim() || "[]");',
+        '    } catch { continue; }',
+        '    const out = {};',
+        '    for (const [name, plainVal, hexVal] of rows) {',
+        '      if (out[name]) continue;',
+        '      const val = plainVal || (hexVal ? decryptVal(hexVal) : "");',
+        '      if (val) out[name] = val;',
+        '    }',
+        '    if (out.sso) {',
+        '      out.profile = path.basename(path.dirname(dbPath));',
+        '      emit(out);',
+        '      process.exit(0);',
+        '    }',
+        '  }',
+        '  emit({ __error: "no_grok_cookie_in_sqlite" });',
+        '} catch (err) {',
+        '  emit({ __error: "sqlite_exception", message: String(err?.message || err).slice(0, 300) });',
+        '}',
+        ''
+    ].join('\n');
+
+    const remoteCmd = 'export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"; node';
+    const res = await runMac99SshScript(host, remoteCmd, remoteSqliteScript, timeoutMs);
+    if (res.timedOut) {
+        return { ok: false, reason: 'timeout', message: `SSH SQLite extraction timed out after ${timeoutMs}ms` };
+    }
+    if (res.spawnError) {
+        return { ok: false, reason: 'spawn_error', message: res.spawnError.message };
+    }
+    try {
+        const parsed = parseMac99MarkerJson(`${res.stdout}\n${res.stderr}`);
+        if (parsed?.sso) {
+            return { ok: true, cookies: parsed };
+        }
+        if (parsed?.__error) {
+            return { ok: false, reason: parsed.__error, code: parsed.code ?? res.code, message: parsed.message || '' };
+        }
+        return { ok: false, reason: 'empty_output', code: res.code, message: (res.stderr || res.stdout || '').trim().slice(0, 200) };
+    } catch (err) {
+        return { ok: false, reason: 'parse_error', message: err.message };
+    }
+}
+
+async function tryMac99EgoCdpCookies(host, timeoutMs) {
+    const remoteNodeScript = [
+        'const task = await taskSpace("grok-cookie-sync");',
+        'try {',
+        '  const page = task.page("p1");',
+        '  let cookies = [];',
+        '  let cdpError = "";',
+        '  try {',
+        '    const res = await page.cdp("Network.getCookies", { urls: ["https://grok.com", "https://accounts.x.ai", "https://x.ai"] });',
+        '    cookies = res?.cookies || [];',
+        '  } catch (e) {',
+        '    cdpError = String(e?.message || e || "");',
+        '  }',
+        '  if (!cookies.some(c => c.name === "sso")) {',
+        '    try {',
+        '      const res = await task.cdp("Storage.getCookies", {});',
+        '      cookies = (res?.cookies || []).filter(c => /grok\\.com|x\\.ai/i.test(c.domain || ""));',
+        '    } catch (e) {',
+        '      if (!cdpError) cdpError = String(e?.message || e || "");',
+        '    }',
+        '  }',
+        '  const out = {};',
+        '  for (const c of cookies) {',
+        '    if (c.name === "sso" || c.name === "sso-rw" || c.name === "cf_clearance") {',
+        '      out[c.name] = c.value;',
+        '    }',
+        '  }',
+        '  if (!out.sso && cdpError) out.__error = cdpError.slice(0, 300);',
+        `  console.log(${JSON.stringify(MAC99_COOKIE_MARKER)} + JSON.stringify(out));`,
+        '} finally {',
+        '  await task.finish({ keep: [] }).catch(() => {});',
+        '}',
+        ''
+    ].join('\n');
+
+    const remoteCmd = 'export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"; ego-browser nodejs';
+    const res = await runMac99SshScript(host, remoteCmd, remoteNodeScript, timeoutMs);
+    if (res.timedOut) {
+        return { ok: false, reason: 'timeout', message: `ego-browser CDP timed out after ${timeoutMs}ms` };
+    }
+    if (res.spawnError) {
+        return { ok: false, reason: 'spawn_error', message: res.spawnError.message };
+    }
+    try {
+        const parsed = parseMac99MarkerJson(`${res.stdout}\n${res.stderr}`);
+        if (parsed?.sso) {
+            return { ok: true, cookies: parsed };
+        }
+        const errMsg = parsed?.__error || (res.stderr || '').trim().slice(0, 200);
+        const isDisallowed = /reading cookies is not allowed/i.test(errMsg);
+        return {
+            ok: false,
+            reason: isDisallowed ? 'cdp_disallowed' : (res.code !== 0 ? `exit_${res.code}` : 'no_sso'),
+            message: errMsg
+        };
+    } catch (err) {
+        return { ok: false, reason: 'parse_error', message: err.message };
+    }
+}
+
+/**
+ * 从远端 mac99 (192.168.50.99) 的 Ego Lite 提取 Grok Cookies：
+ * 1. 优先在 mac99 进程内读取 Ego Lite SQLite + macOS Keychain 解密（兼容 Ego Lite >= 0.6.4.23 禁用 CDP 读 Cookie）
+ * 2. 若 Keychain 在无头 SSH 下受限（errSecInteractionNotAllowed / rc=36），回退至 ego-browser CLI CDP
+ * 3. 若两者均受系统/应用权限限制，输出明确可操作诊断日志
+ */
+export async function getMac99EgoBrowserCookies(options = {}) {
+    const identities = getLocalIdentities();
+    const host = String(options.host || process.env.GROK_MAC99_HOST || identities.grokMac99Host || 'mac99').trim();
+    const preferredProfile = String(options.preferredProfile || process.env.GROK_MAC99_PROFILE || '').trim();
+    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 7000;
+    if (!host) return null;
+
+    const sqliteRes = await tryMac99SqliteKeychainCookies(host, preferredProfile, timeoutMs);
+    if (sqliteRes.ok && sqliteRes.cookies?.sso) {
+        return sqliteRes.cookies;
+    }
+
+    const cdpRes = await tryMac99EgoCdpCookies(host, timeoutMs);
+    if (cdpRes.ok && cdpRes.cookies?.sso) {
+        return cdpRes.cookies;
+    }
+
+    if (sqliteRes.reason === 'keychain_locked' && cdpRes.reason === 'cdp_disallowed') {
+        logger.warn(
+            `[GrokRefresher] mac99 (${host}) cookie auto-refresh blocked: ` +
+            `Keychain denies non-GUI SSH access (rc=${sqliteRes.code ?? 36}, errSecInteractionNotAllowed) ` +
+            `and Ego Lite >= 0.6.4.23 blocks CDP cookie reads ("Reading cookies is not allowed"). ` +
+            `Unlock mac99 login keychain or allow /usr/bin/security access to "ego Safe Storage" in Keychain Access.`
+        );
+    } else {
+        logger.warn(
+            `[GrokRefresher] mac99 (${host}) cookie extraction failed: ` +
+            `sqlite=${sqliteRes.reason}${sqliteRes.message ? ` (${sqliteRes.message})` : ''}; ` +
+            `cdp=${cdpRes.reason}${cdpRes.message ? ` (${cdpRes.message})` : ''}`
+        );
+    }
+    return null;
 }
 
 function normalizeEmailFromConfig(config = {}) {
@@ -346,7 +506,7 @@ export async function refreshGrokToken(config = {}) {
                 : `${bridgeBaseUrl}/api/grok-cookies`;
 
             const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 12000);
+            const timer = setTimeout(() => controller.abort(), 20000);
             const res = await fetch(queryUrl, { signal: controller.signal });
             clearTimeout(timer);
 

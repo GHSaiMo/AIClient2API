@@ -1,5 +1,6 @@
-import { describe, it, expect } from '@jest/globals';
+import { describe, it, expect, jest } from '@jest/globals';
 import crypto from 'crypto';
+import { UndiciHttpClient } from '../../src/utils/undici-client.js';
 import {
     parsePowResources,
     buildPowConfig,
@@ -12,7 +13,8 @@ import { solveTurnstileToken } from '../../src/providers/chatgpt/chatgpt-turnsti
 import {
     decodeJwtPayload,
     isJwtExpiredOrNear,
-    extractQuotaAndRestoreAt
+    extractQuotaAndRestoreAt,
+    refreshSessionFromCookies
 } from '../../src/providers/chatgpt/chatgpt-token-service.js';
 import {
     decodeImageBase64,
@@ -257,6 +259,76 @@ describe('ChatGPT Web Reverse Protocol & Pool Integration Suite', () => {
             const { fileIds, sedimentIds } = service._extractImageReferenceIds(payload, excludeIds);
             expect(fileIds).toEqual(['file_00000000dddd4444eeee5555ffff6666']);
             expect(sedimentIds).toEqual(['file_00000000dddd4444eeee5555ffff6666']);
+        });
+
+        it('should reject an already-expired JWT returned by /api/auth/session', async () => {
+            const expiredExp = Math.floor(Date.now() / 1000) - 600;
+            const expiredJwt = `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ exp: expiredExp, email: 'stale@example.com' })).toString('base64')}.sig`;
+            const spy = jest.spyOn(UndiciHttpClient.prototype, 'request').mockResolvedValueOnce({
+                status: 200,
+                headers: {},
+                data: {
+                    accessToken: expiredJwt,
+                    user: { email: 'stale@example.com' }
+                }
+            });
+
+            try {
+                await expect(
+                    refreshSessionFromCookies('__Secure-next-auth.session-token=stale')
+                ).rejects.toMatchObject({
+                    isExpiredSessionCookie: true,
+                    isDefinitiveAuthFailure: true
+                });
+            } finally {
+                spy.mockRestore();
+            }
+        });
+
+        it('should fall back to fresh browser cookies when stored cookies return an expired JWT', async () => {
+            const now = Math.floor(Date.now() / 1000);
+            const expiredJwt = `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ exp: now - 300 })).toString('base64')}.sig`;
+            const freshJwt = `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({
+                exp: now + 7200,
+                'https://api.openai.com/profile': { email: 'fresh@example.com' },
+                'https://api.openai.com/auth': { chatgpt_plan_type: 'plus', chatgpt_account_id: 'acc-1' }
+            })).toString('base64')}.sig`;
+
+            const reqSpy = jest.spyOn(UndiciHttpClient.prototype, 'request')
+                .mockResolvedValueOnce({
+                    status: 200,
+                    headers: {},
+                    data: { accessToken: expiredJwt }
+                })
+                .mockResolvedValueOnce({
+                    status: 200,
+                    headers: {},
+                    data: {
+                        accessToken: freshJwt,
+                        user: { email: 'fresh@example.com' },
+                        account: { id: 'acc-1', planType: 'plus' }
+                    }
+                });
+
+            const service = new ChatGPTWebService({
+                cookie_header: '__Secure-next-auth.session-token=stale-cookie',
+                email: 'fresh@example.com'
+            });
+            const pullSpy = jest.spyOn(service, '_pullFreshBrowserCookies')
+                .mockResolvedValueOnce('__Secure-next-auth.session-token=fresh-cookie');
+
+            try {
+                const ok = await service.refreshToken();
+                expect(ok).toBe(true);
+                expect(pullSpy).toHaveBeenCalledTimes(1);
+                expect(reqSpy).toHaveBeenCalledTimes(2);
+                expect(service.accessToken).toBe(freshJwt);
+                expect(service.cookieHeader).toContain('fresh-cookie');
+                expect(service.accountType).toBe('plus');
+            } finally {
+                pullSpy.mockRestore();
+                reqSpy.mockRestore();
+            }
         });
     });
 
