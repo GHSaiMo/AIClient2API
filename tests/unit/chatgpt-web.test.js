@@ -330,6 +330,30 @@ describe('ChatGPT Web Reverse Protocol & Pool Integration Suite', () => {
                 reqSpy.mockRestore();
             }
         });
+
+        it('should download images via direct proxy first and fall back to _request only on 403', async () => {
+            const service = new ChatGPTWebService({
+                access_token: 'fake-token',
+                cookie_header: 'oai-did=dev-1',
+            });
+
+            const directSpy = jest.spyOn(service.client, 'request')
+                .mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { response: { status: 403 } }));
+            const sidecarSpy = jest.spyOn(service, '_request')
+                .mockResolvedValueOnce({ data: Buffer.from('PNGDATA') });
+
+            try {
+                const b64 = await service.downloadImageAsBase64('https://chatgpt.com/backend-api/estuary/content?id=file_1');
+                expect(b64).toBe(Buffer.from('PNGDATA').toString('base64'));
+                expect(directSpy).toHaveBeenCalledTimes(1);
+                expect(directSpy.mock.calls[0][0].timeout).toBe(120000);
+                expect(sidecarSpy).toHaveBeenCalledTimes(1);
+                expect(sidecarSpy.mock.calls[0][1].timeout).toBe(120000);
+            } finally {
+                directSpy.mockRestore();
+                sidecarSpy.mockRestore();
+            }
+        });
     });
 
     describe('6. Constants, Protocols & Converters Registry', () => {

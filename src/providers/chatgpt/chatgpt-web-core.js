@@ -2,7 +2,7 @@ import { UndiciHttpClient } from '../../utils/undici-client.js';
 import { v4 as uuidv4 } from 'uuid';
 import logger from '../../utils/logger.js';
 import { MODEL_PROVIDER } from '../../utils/common.js';
-import { configureUndiciTLSSidecar, getUndiciDispatcherForUrl } from '../../utils/proxy-utils.js';
+import { configureUndiciProxy, configureUndiciTLSSidecar, getUndiciDispatcherForUrl } from '../../utils/proxy-utils.js';
 import { parsePowResources, buildLegacyRequirementsToken, buildProofToken, DEFAULT_POW_SCRIPT } from './chatgpt-pow.js';
 import { solveTurnstileToken } from './chatgpt-turnstile.js';
 import {
@@ -843,13 +843,39 @@ export class ChatGPTWebService {
             ? this._buildHeaders(new URL(url).pathname, { 'Accept': '*/*' })
             : { 'User-Agent': this.userAgent, 'Accept': '*/*' };
 
-        const res = await this._request(url, {
+        // 大体积 PNG 下载优先绕过 tls-sidecar（避免 Go http2 64KB 窗口限速与拖慢共享 H2 连接），
+        // 仅在遭遇 Cloudflare 403 时回退至 tls-sidecar。
+        const effectiveConfig = this._getEffectiveConfig();
+        const providerType = effectiveConfig.MODEL_PROVIDER || MODEL_PROVIDER.CHATGPT_WEB;
+        const directReqOptions = {
+            url,
             method: 'GET',
-            headers,
-            timeout: 60000,
+            headers: { ...headers },
+            timeout: 120000,
             responseType: 'arraybuffer',
-        });
-        return Buffer.from(res.data).toString('base64');
+        };
+        configureUndiciProxy(directReqOptions, effectiveConfig, providerType);
+        if (!directReqOptions.dispatcher && this.proxyUrl) {
+            directReqOptions.dispatcher = getUndiciDispatcherForUrl(this.proxyUrl, 'ChatGPT-Web-Image');
+            directReqOptions.proxyUrl = this.proxyUrl;
+        }
+
+        try {
+            const res = await this.client.request(directReqOptions);
+            return Buffer.from(res.data).toString('base64');
+        } catch (err) {
+            if (err.response?.status !== 403) {
+                throw err;
+            }
+            logger.warn('[ChatGPT Web] Direct image download returned 403; retrying via TLS sidecar...');
+            const res = await this._request(url, {
+                method: 'GET',
+                headers,
+                timeout: 120000,
+                responseType: 'arraybuffer',
+            });
+            return Buffer.from(res.data).toString('base64');
+        }
     }
 
     _extractPrompt(requestBody) {
