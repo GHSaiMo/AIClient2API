@@ -240,7 +240,7 @@ export function applyDynamicTimeout(reqOptions, body, options = {}) {
     reqOptions._dynamicTimeoutDetails = dynamic.details;
     if (options.logPrefix) {
         const d = dynamic.details;
-        logger.info(`${options.logPrefix} dynamic timeout: ${dynamic.timeoutMs}ms (Tokens: ~${d.estimatedTokens}, Media: ${d.mediaCount}, Thinking: ${d.hasThinking})`);
+        logger.debug(`${options.logPrefix} dynamic timeout: ${dynamic.timeoutMs}ms (Tokens: ~${d.estimatedTokens}, Media: ${d.mediaCount}, Thinking: ${d.hasThinking})`);
     }
     return dynamic;
 }

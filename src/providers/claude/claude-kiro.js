@@ -483,7 +483,6 @@ export class KiroApiService {
             'x-amzn-kiro-agent-mode': 'vibe',
             'x-amz-user-agent': `aws-sdk-js/1.0.34 KiroIDE-${kiroVersion}-${machineId}`,
             'user-agent': `aws-sdk-js/1.0.34 ua/2.1 os/${osName} lang/js md/nodejs#${nodeVersion} api/codewhispererstreaming#1.0.34 m/E KiroIDE-${kiroVersion}-${machineId}`,
-            'Connection': 'close'
         };
         
         this.client = new UndiciHttpClient({
@@ -762,6 +761,8 @@ async saveCredentialsToFile(filePath, newData) {
                 method: 'post',
                 url: refreshUrl,
                 data: requestBody,
+                // 共享凭据刷新严禁继承单个客户端请求的 AbortSignal，防止单客户端断连掐断全池刷新
+                ignoreClientAbort: true,
                 ...refreshConfig
             };
             this._applySidecar(reqOptions);
@@ -1805,7 +1806,7 @@ async saveCredentialsToFile(filePath, newData) {
         await this._prepareAccessTokenForRequest('generateContent');
         
         const finalModel = resolveKiroModel(model, this.config);
-        logger.info(`[Kiro] Calling generateContent with model: ${finalModel}`);
+        logger.debug(`[Kiro] Calling generateContent with model: ${finalModel}`);
         
         // Estimate input tokens before making the API call
         const inputTokens = this.estimateInputTokens(requestBody);
@@ -3110,7 +3111,7 @@ async saveCredentialsToFile(filePath, newData) {
             const expirationTime = new Date(this.expiresAt);
             const nearMinutes = 30;
             const { message, isNearExpiry } = formatExpiryLog('Kiro', expirationTime.getTime(), nearMinutes);
-            logger.info(message);
+            logger.debug(message);
             return isNearExpiry;
         } catch (error) {
             logger.error(`[Kiro] Error checking expiry date: ${this.expiresAt}, Error: ${error.message}`);

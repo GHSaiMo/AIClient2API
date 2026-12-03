@@ -102,6 +102,15 @@ function parseCodexRetryAfterMs(errorBody) {
     return null;
 }
 
+function isTransientCodexSocketReset(error) {
+    if (!error || error.isClientAbort || error.response?.status) {
+        return false;
+    }
+    const code = String(error.code || '').toUpperCase();
+    const msg = String(error.message || '').toLowerCase();
+    return code === 'ECONNRESET' || code === 'UND_ERR_SOCKET' || msg.includes('socket connection was closed unexpectedly');
+}
+
 function extractSSEData(line) {
     const trimmedLine = String(line || '').trim();
     if (!trimmedLine || trimmedLine.startsWith(':') || trimmedLine.startsWith('event:') || trimmedLine.startsWith('id:') || trimmedLine.startsWith('retry:')) {
@@ -317,7 +326,18 @@ export class CodexApiService {
             this._applySidecar(reqOptions);
             applyDynamicTimeout(reqOptions, body, { logPrefix: '[Codex Timeout Guard] callApi' });
 
-            const response = await this.client.request(reqOptions);
+            let response;
+            try {
+                response = await this.client.request(reqOptions);
+            } catch (firstErr) {
+                if (isTransientCodexSocketReset(firstErr)) {
+                    logger.warn(`[Codex] Transient pre-response socket reset on non-stream call (${firstErr.message}), retrying once...`);
+                    await new Promise(resolve => setTimeout(resolve, 200));
+                    response = await this.client.request(reqOptions);
+                } else {
+                    throw firstErr;
+                }
+            }
 
             return this.parseNonStreamResponse(response.data);
         } catch (error) {
@@ -389,7 +409,18 @@ export class CodexApiService {
             this._applySidecar(reqOptions);
             applyDynamicTimeout(reqOptions, body, { logPrefix: '[Codex Timeout Guard] stream' });
 
-            const streamRes = await this.client.streamRequest(reqOptions.url, reqOptions);
+            let streamRes;
+            try {
+                streamRes = await this.client.streamRequest(reqOptions.url, reqOptions);
+            } catch (firstErr) {
+                if (isTransientCodexSocketReset(firstErr)) {
+                    logger.warn(`[Codex] Transient pre-response socket reset on stream call (${firstErr.message}), retrying once...`);
+                    await new Promise(resolve => setTimeout(resolve, 200));
+                    streamRes = await this.client.streamRequest(reqOptions.url, reqOptions);
+                } else {
+                    throw firstErr;
+                }
+            }
 
             yield* this.parseSSEStream(streamRes.lines());
         } catch (error) {
@@ -648,7 +679,14 @@ export class CodexApiService {
             logger.info('[Codex] Token refreshed successfully');
         } catch (error) {
             logger.error('[Codex] Failed to refresh token:', error.message);
-            throw new Error('Failed to refresh Codex token. Please re-authenticate.');
+            const wrapped = new Error(`Failed to refresh Codex token (${error.message}). Please re-authenticate.`);
+            if (error?.isDefinitiveAuthFailure) {
+                wrapped.isDefinitiveAuthFailure = true;
+            }
+            if (error?.status || error?.response?.status) {
+                wrapped.status = error.status || error.response.status;
+            }
+            throw wrapped;
         }
     }
 
@@ -665,7 +703,7 @@ export class CodexApiService {
         }
         const nearMinutes = 20;
         const {message, isNearExpiry} = formatExpiryLog('Codex', expiry, nearMinutes);
-        logger.info(message);
+        logger.debug(message);
         return isNearExpiry;
     }
 

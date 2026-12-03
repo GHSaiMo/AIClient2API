@@ -82,6 +82,8 @@ export class ChatGPTWebService {
         this.accountId = extractAccountIdFromJwt(this.accessToken);
         this.client = new UndiciHttpClient();
         this.isInitialized = false;
+        this._refreshPromise = null;
+        this._bootstrapPromise = null;
     }
 
     _resolveInitialCookieHeader(config) {
@@ -129,7 +131,7 @@ export class ChatGPTWebService {
         return effective;
     }
 
-    _request(urlOrPath, { method = 'GET', headers = {}, data = null, timeout = 60000, responseType = 'json' } = {}) {
+    _request(urlOrPath, { method = 'GET', headers = {}, data = null, timeout = 60000, responseType = 'json', ignoreClientAbort = false } = {}) {
         const fullUrl = /^https?:\/\//i.test(urlOrPath) ? urlOrPath : `${this.baseUrl}${urlOrPath}`;
         const effectiveConfig = this._getEffectiveConfig();
         const providerType = effectiveConfig.MODEL_PROVIDER || MODEL_PROVIDER.CHATGPT_WEB;
@@ -141,6 +143,7 @@ export class ChatGPTWebService {
             ...(data !== null ? { data } : {}),
             timeout,
             responseType,
+            ...(ignoreClientAbort ? { ignoreClientAbort: true } : {}),
         };
 
         configureUndiciTLSSidecar(reqOptions, effectiveConfig, providerType, this.baseUrl);
@@ -355,6 +358,21 @@ export class ChatGPTWebService {
     }
 
     async refreshToken() {
+        if (this._refreshPromise) {
+            return await this._refreshPromise;
+        }
+        const op = this._doRefreshToken();
+        this._refreshPromise = op;
+        try {
+            return await op;
+        } finally {
+            if (this._refreshPromise === op) {
+                this._refreshPromise = null;
+            }
+        }
+    }
+
+    async _doRefreshToken() {
         if (this.refreshTokenValue) {
             try {
                 logger.info(`[ChatGPT Web] Refreshing token via OAuth for ${this.email || this.uuid || 'default'}...`);
@@ -459,26 +477,41 @@ export class ChatGPTWebService {
 
     async bootstrap() {
         if (this.hasBootstrapped) return;
+        if (this._bootstrapPromise) {
+            await this._bootstrapPromise;
+            return;
+        }
+        const op = (async () => {
+            try {
+                const res = await this._request('/', {
+                    method: 'GET',
+                    headers: {
+                        'User-Agent': this.userAgent,
+                        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+                        'Sec-Ch-Ua': this.fp['sec-ch-ua'],
+                        'Sec-Ch-Ua-Mobile': this.fp['sec-ch-ua-mobile'],
+                        'Sec-Ch-Ua-Platform': this.fp['sec-ch-ua-platform'],
+                        ...(this.cookieHeader ? { 'Cookie': this.cookieHeader } : {}),
+                    },
+                    timeout: 15000,
+                    responseType: 'text',
+                    ignoreClientAbort: true,
+                });
+                const [sources, dataBuild] = parsePowResources(res.data);
+                if (sources && sources.length > 0) this.powScriptSources = sources;
+                if (dataBuild) this.powDataBuild = dataBuild;
+                this.hasBootstrapped = true;
+            } catch (e) {
+                logger.debug(`[ChatGPT Web] Bootstrap warning: ${e.message}`);
+            }
+        })();
+        this._bootstrapPromise = op;
         try {
-            const res = await this._request('/', {
-                method: 'GET',
-                headers: {
-                    'User-Agent': this.userAgent,
-                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-                    'Sec-Ch-Ua': this.fp['sec-ch-ua'],
-                    'Sec-Ch-Ua-Mobile': this.fp['sec-ch-ua-mobile'],
-                    'Sec-Ch-Ua-Platform': this.fp['sec-ch-ua-platform'],
-                    ...(this.cookieHeader ? { 'Cookie': this.cookieHeader } : {}),
-                },
-                timeout: 15000,
-                responseType: 'text',
-            });
-            const [sources, dataBuild] = parsePowResources(res.data);
-            if (sources && sources.length > 0) this.powScriptSources = sources;
-            if (dataBuild) this.powDataBuild = dataBuild;
-            this.hasBootstrapped = true;
-        } catch (e) {
-            logger.debug(`[ChatGPT Web] Bootstrap warning: ${e.message}`);
+            await op;
+        } finally {
+            if (this._bootstrapPromise === op) {
+                this._bootstrapPromise = null;
+            }
         }
     }
 
@@ -1120,6 +1153,9 @@ export class ChatGPTWebService {
                 } catch (refreshErr) {
                     logger.error(`[ChatGPT Web] In-flight refresh failed: ${refreshErr.message}`);
                     refreshErr.shouldSwitchCredential = true;
+                    if (refreshErr.response?.status === 401 || refreshErr.status === 401 || /expired|sign in again/i.test(String(refreshErr.message || ''))) {
+                        refreshErr.isDefinitiveAuthFailure = true;
+                    }
                     throw refreshErr;
                 }
             }

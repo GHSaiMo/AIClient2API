@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -123,7 +124,7 @@ func newUTLSRoundTripper(proxyURL string) *utlsRoundTripper {
 		h2Transport: &http2.Transport{
 			StrictMaxConcurrentStreams: true,
 			AllowHTTP:                  false,
-			ReadIdleTimeout:            45 * time.Second,
+			ReadIdleTimeout:            30 * time.Second,
 			PingTimeout:                15 * time.Second,
 		},
 		h2Conns:  make(map[string][]*http2.ClientConn),
@@ -156,6 +157,13 @@ func newUTLSRoundTripper(proxyURL string) *utlsRoundTripper {
 	return rt
 }
 
+func isClientContextError(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 func (rt *utlsRoundTripper) pickH2ConnLocked(addr string) *http2.ClientConn {
 	conns := rt.h2Conns[addr]
 	if len(conns) == 0 {
@@ -163,14 +171,16 @@ func (rt *utlsRoundTripper) pickH2ConnLocked(addr string) *http2.ClientConn {
 	}
 	alive := conns[:0]
 	var chosen *http2.ClientConn
+	minStreams := int(^uint(0) >> 1)
 	for _, cc := range conns {
 		st := cc.State()
 		if st.Closed || st.Closing {
 			continue
 		}
 		alive = append(alive, cc)
-		if chosen == nil && cc.CanTakeNewRequest() {
+		if cc.CanTakeNewRequest() && st.StreamsActive < minStreams {
 			chosen = cc
+			minStreams = st.StreamsActive
 		}
 	}
 	if len(alive) == 0 {
@@ -220,8 +230,15 @@ func (rt *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 		if err == nil {
 			return resp, nil
 		}
+		// 单请求客户端取消/超时不应驱逐共享的健康 H2 多路复用连接
+		if isClientContextError(req.Context(), err) {
+			return nil, err
+		}
 		log.Printf("[TLS-Sidecar] Cached H2 conn failed for %s: %v", addr, err)
 		rt.removeH2Conn(addr, cc)
+		if st := cc.State(); !st.Closed {
+			go cc.Close()
+		}
 		// 若请求体已被消费且不可重放，直接返回错误交给上层处理
 		if req.Body != nil && req.Body != http.NoBody && req.GetBody == nil {
 			return nil, err
@@ -489,7 +506,40 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 
 // ──────────────── uTLS Dial ────────────────
 
+var socksDialerCache sync.Map // proxyURL -> proxy.Dialer
+
+func isTransientHandshakeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "broken pipe")
+}
+
 func dialUTLS(ctx context.Context, network, addr string, proxyURL string, nextProtos []string) (*utls.UConn, error) {
+	conn, err := dialUTLSOnce(ctx, network, addr, proxyURL, nextProtos)
+	if err == nil {
+		return conn, nil
+	}
+	// 上游代理瞬断导致的 EOF/RST 握手失败透明快重拨 1 次，消除偶发 502
+	if ctx.Err() == nil && isTransientHandshakeError(err) {
+		log.Printf("[TLS-Sidecar] Transient dial/handshake error for %s (%v), retrying once...", addr, err)
+		select {
+		case <-time.After(150 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return dialUTLSOnce(ctx, network, addr, proxyURL, nextProtos)
+	}
+	return nil, err
+}
+
+func dialUTLSOnce(ctx context.Context, network, addr string, proxyURL string, nextProtos []string) (*utls.UConn, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		host = addr
@@ -536,6 +586,28 @@ func dialUTLS(ctx context.Context, network, addr string, proxyURL string, nextPr
 
 // ──────────────── Proxy Dialer ────────────────
 
+func getCachedSocksDialer(proxyURL string, parsed *url.URL) (proxy.Dialer, error) {
+	if cached, ok := socksDialerCache.Load(proxyURL); ok {
+		return cached.(proxy.Dialer), nil
+	}
+	var auth *proxy.Auth
+	if parsed.User != nil {
+		auth = &proxy.Auth{
+			User: parsed.User.Username(),
+		}
+		auth.Password, _ = parsed.User.Password()
+	}
+	dialer, err := proxy.SOCKS5("tcp", parsed.Host, auth, &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("socks5 dialer: %w", err)
+	}
+	actual, _ := socksDialerCache.LoadOrStore(proxyURL, dialer)
+	return actual.(proxy.Dialer), nil
+}
+
 func dialViaProxy(ctx context.Context, network, addr string, proxyURL string) (net.Conn, error) {
 	parsed, err := url.Parse(proxyURL)
 	if err != nil {
@@ -544,19 +616,9 @@ func dialViaProxy(ctx context.Context, network, addr string, proxyURL string) (n
 
 	switch strings.ToLower(parsed.Scheme) {
 	case "socks5", "socks5h", "socks4", "socks":
-		var auth *proxy.Auth
-		if parsed.User != nil {
-			auth = &proxy.Auth{
-				User: parsed.User.Username(),
-			}
-			auth.Password, _ = parsed.User.Password()
-		}
-		dialer, err := proxy.SOCKS5("tcp", parsed.Host, auth, &net.Dialer{
-			Timeout:   15 * time.Second,
-			KeepAlive: 30 * time.Second,
-		})
+		dialer, err := getCachedSocksDialer(proxyURL, parsed)
 		if err != nil {
-			return nil, fmt.Errorf("socks5 dialer: %w", err)
+			return nil, err
 		}
 		if ctxDialer, ok := dialer.(proxy.ContextDialer); ok {
 			return ctxDialer.DialContext(ctx, network, addr)

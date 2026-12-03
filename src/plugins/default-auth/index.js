@@ -12,16 +12,22 @@
 import * as crypto from 'crypto';
 import logger from '../../utils/logger.js';
 
+let cachedExpectedKeyRaw = null;
+let cachedExpectedKeyHash = null;
+
 /**
- * 常量时间密钥比对，消除时序侧信道风险
+ * 常量时间密钥比对，消除时序侧信道风险（缓存固定服务端密钥哈希减少 50% SHA-256 开销）
  */
 export function timingSafeCompareKey(candidate, expected) {
     if (typeof candidate !== 'string' || typeof expected !== 'string' || expected.length === 0) {
         return false;
     }
     const hashCandidate = crypto.createHash('sha256').update(candidate, 'utf8').digest();
-    const hashExpected = crypto.createHash('sha256').update(expected, 'utf8').digest();
-    const hashesMatch = crypto.timingSafeEqual(hashCandidate, hashExpected);
+    if (expected !== cachedExpectedKeyRaw) {
+        cachedExpectedKeyRaw = expected;
+        cachedExpectedKeyHash = crypto.createHash('sha256').update(expected, 'utf8').digest();
+    }
+    const hashesMatch = crypto.timingSafeEqual(hashCandidate, cachedExpectedKeyHash);
     return hashesMatch && candidate.length === expected.length;
 }
 

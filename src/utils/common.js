@@ -215,7 +215,7 @@ export function getClientIp(req, config = {}) {
  */
 export function getRequestBody(req, options = {}) {
     return new Promise((resolve, reject) => {
-        let body = '';
+        const chunks = [];
         let receivedBytes = 0;
         let settled = false;
         const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : DEFAULT_REQUEST_BODY_MAX_BYTES;
@@ -251,7 +251,8 @@ export function getRequestBody(req, options = {}) {
 
         req.on('data', chunk => {
             if (settled) return;
-            receivedBytes += chunk.length;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            receivedBytes += buf.length;
             if (maxBytes && receivedBytes > maxBytes) {
                 const error = new Error(`Request body too large. Maximum size is ${maxBytes} bytes.`);
                 error.statusCode = 413;
@@ -259,15 +260,18 @@ export function getRequestBody(req, options = {}) {
                 rejectTooLarge(error);
                 return;
             }
-            body += chunk.toString();
+            chunks.push(buf);
         });
         req.on('end', () => {
             if (settled) return;
             settled = true;
-            if (!body) {
+            if (receivedBytes === 0) {
                 return resolve({});
             }
             try {
+                const body = chunks.length === 1
+                    ? chunks[0].toString('utf8')
+                    : Buffer.concat(chunks, receivedBytes).toString('utf8');
                 resolve(JSON.parse(body));
             } catch (error) {
                 reject(new Error("Invalid JSON in request body."));
@@ -305,13 +309,19 @@ export async function logConversation(type, content, logMode, logFilename) {
  * @param {string} REQUIRED_API_KEY - The API key required for authorization.
  * @returns {boolean} True if authorized, false otherwise.
  */
+let cachedExpectedKeyRaw = null;
+let cachedExpectedKeyHash = null;
+
 function timingSafeEqualString(candidate, expected) {
     if (typeof candidate !== 'string' || typeof expected !== 'string' || expected.length === 0) {
         return false;
     }
     const hashA = crypto.createHash('sha256').update(candidate, 'utf8').digest();
-    const hashB = crypto.createHash('sha256').update(expected, 'utf8').digest();
-    return crypto.timingSafeEqual(hashA, hashB) && candidate.length === expected.length;
+    if (expected !== cachedExpectedKeyRaw) {
+        cachedExpectedKeyRaw = expected;
+        cachedExpectedKeyHash = crypto.createHash('sha256').update(expected, 'utf8').digest();
+    }
+    return crypto.timingSafeEqual(hashA, cachedExpectedKeyHash) && candidate.length === expected.length;
 }
 
 export function isAuthorized(req, requestUrl, REQUIRED_API_KEY) {
@@ -547,6 +557,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                 model = requestBody.model;
             }
 
+            const shouldCollectPromptLog = Boolean(PROMPT_LOG_MODE && PROMPT_LOG_MODE !== 'none');
             for await (const nativeChunk of nativeStream) {
             // 检查客户端是否已断开连接
             if (clientDisconnected.value) {
@@ -567,10 +578,12 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                 throw policyError;
             }
             
-            // Extract text for logging purposes
-            const chunkText = extractResponseText(nativeChunk, toProvider);
-            if (chunkText && !Array.isArray(chunkText)) {
-                fullResponseTextChunks.push(chunkText);
+            // 仅在开启 Prompt 日志时才提取拼接分块文本，避免常规生产流量每 chunk 无效字符串分配
+            if (shouldCollectPromptLog) {
+                const chunkText = extractResponseText(nativeChunk, toProvider);
+                if (chunkText && !Array.isArray(chunkText)) {
+                    fullResponseTextChunks.push(chunkText);
+                }
             }
 
             // Convert the complete chunk object to the client's format (fromProvider), if necessary.
@@ -679,7 +692,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         // 流式请求成功完成，统计使用次数，错误次数重置为0
         if (providerPoolManager && pooluuid) {
             const customNameDisplay = customName ? `, ${customName}` : '';
-            logger.info(`[Provider Pool] Increasing usage count for ${toProvider} (${pooluuid}${customNameDisplay}) after successful stream request`);
+            logger.debug(`[Provider Pool] Increasing usage count for ${toProvider} (${pooluuid}${customNameDisplay}) after successful stream request`);
             providerPoolManager.markProviderHealthy(toProvider, {
                 uuid: pooluuid
             });
@@ -831,54 +844,67 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         // 凭证已被标记为不健康后，尝试切换到新凭证重试
         // 不再依赖状态码判断，只要凭证被标记不健康且可以重试，就尝试切换
         if (credentialMarkedUnhealthy && currentRetry < maxRetries && providerPoolManager && CONFIG) {
-            // 使用指数退避 + 抖动，避免过短或剧烈波动的等待时间
-            const retryDelay = calculateRetryDelay(currentRetry, 1000, 8000);
-            logger.info(`[Stream Retry] Credential marked unhealthy. Waiting ${retryDelay}ms before retry ${currentRetry + 1}/${maxRetries} with different credential...`);
-            await new Promise(resolve => setTimeout(resolve, retryDelay));
-            
-            try {
-                // 动态导入以避免循环依赖
-                const { getApiServiceWithFallback } = await import('../services/service-manager.js');
-                const prevExcludeUuids = Array.isArray(retryContext?.excludeUuids) ? retryContext.excludeUuids : [];
-                const currentExcludeUuids = pooluuid ? [...new Set([...prevExcludeUuids, pooluuid])] : prevExcludeUuids;
-                // 使用 acquireSlot: true 以占用新凭证的并发插槽，并排除已失败节点
-                const result = await getApiServiceWithFallback(CONFIG, model, { acquireSlot: true, excludeUuids: currentExcludeUuids });
+            const prevExcludeUuids = Array.isArray(retryContext?.excludeUuids) ? retryContext.excludeUuids : [];
+            const currentExcludeUuids = pooluuid ? [...new Set([...prevExcludeUuids, pooluuid])] : prevExcludeUuids;
+            const isDefinitiveFail = error.isDefinitiveAuthFailure === true || status === 401;
+            const hasAlternative = typeof providerPoolManager.hasHealthyAlternative === 'function'
+                ? providerPoolManager.hasHealthyAlternative(toProvider, currentExcludeUuids)
+                : true;
+
+            if (isDefinitiveFail && !hasAlternative) {
+                logger.warn(`[Stream Retry] Skipping retry: no healthy alternative credential available for ${toProvider}.`);
+            } else {
+                // 使用指数退避 + 抖动，避免过短或剧烈波动的等待时间
+                const retryDelay = calculateRetryDelay(currentRetry, 1000, 8000);
+                logger.info(`[Stream Retry] Credential marked unhealthy. Waiting ${retryDelay}ms before retry ${currentRetry + 1}/${maxRetries} with different credential...`);
+                await new Promise(resolve => setTimeout(resolve, retryDelay));
                 
-                if (result && result.service) {
-                    logger.info(`[Stream Retry] Switched to new credential: ${result.uuid} (provider: ${result.actualProviderType})`);
-                    
-                    // 使用新服务重试
-                    const newRetryContext = {
-                        ...retryContext,
-                        CONFIG,
-                        currentRetry: currentRetry + 1,
-                        maxRetries,
+                try {
+                    // 动态导入以避免循环依赖
+                    const { getApiServiceWithFallback } = await import('../services/service-manager.js');
+                    // 使用 acquireSlot: true 以占用新凭证的并发插槽，并排除已失败节点
+                    const result = await getApiServiceWithFallback(CONFIG, model, {
+                        acquireSlot: true,
                         excludeUuids: currentExcludeUuids,
-                        clientDisconnected,  // 传递断开状态
-                        streamAbortController,
-                        anyDataSent          // 传递数据发送状态
-                    };
+                        strictExclude: isDefinitiveFail
+                    });
                     
-                    // 递归调用，使用新的服务
-                    return await handleStreamRequest(
-                        res,
-                        result.service,
-                        result.actualModel || model,
-                        requestBody,
-                        fromProvider,
-                        result.actualProviderType || toProvider,
-                        PROMPT_LOG_MODE,
-                        PROMPT_LOG_FILENAME,
-                        providerPoolManager,
-                        result.uuid,
-                        result.serviceConfig?.customName || customName,
-                        newRetryContext
-                    );
-                } else {
-                    logger.info(`[Stream Retry] No healthy credential available for retry.`);
+                    if (result && result.service) {
+                        logger.info(`[Stream Retry] Switched to new credential: ${result.uuid} (provider: ${result.actualProviderType})`);
+                        
+                        // 使用新服务重试
+                        const newRetryContext = {
+                            ...retryContext,
+                            CONFIG,
+                            currentRetry: currentRetry + 1,
+                            maxRetries,
+                            excludeUuids: currentExcludeUuids,
+                            clientDisconnected,  // 传递断开状态
+                            streamAbortController,
+                            anyDataSent          // 传递数据发送状态
+                        };
+                        
+                        // 递归调用，使用新的服务
+                        return await handleStreamRequest(
+                            res,
+                            result.service,
+                            result.actualModel || model,
+                            requestBody,
+                            fromProvider,
+                            result.actualProviderType || toProvider,
+                            PROMPT_LOG_MODE,
+                            PROMPT_LOG_FILENAME,
+                            providerPoolManager,
+                            result.uuid,
+                            result.serviceConfig?.customName || customName,
+                            newRetryContext
+                        );
+                    } else {
+                        logger.info(`[Stream Retry] No healthy credential available for retry.`);
+                    }
+                } catch (retryError) {
+                    logger.error(`[Stream Retry] Failed to get alternative service:`, retryError.message);
                 }
-            } catch (retryError) {
-                logger.error(`[Stream Retry] Failed to get alternative service:`, retryError.message);
             }
         }
 
@@ -976,8 +1002,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             }
         } catch (_) {}
 
-        // 只在首次请求时记录日志（避免重试时重复记录）
-        if (!isRetry) {
+        // 只在首次请求且开启日志时记录输出（避免重试重复或无效 join）
+        if (!isRetry && PROMPT_LOG_MODE && PROMPT_LOG_MODE !== 'none' && fullResponseTextChunks.length > 0) {
             const fullResponseText = fullResponseTextChunks.join('');
             await logConversation('output', fullResponseText, PROMPT_LOG_MODE, PROMPT_LOG_FILENAME);
         }
@@ -1064,7 +1090,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         // Convert the response back to the client's format (fromProvider), if necessary.
         let clientResponse = nativeResponse;
         if (needsConversion) {
-            logger.info(`[Response Convert] Converting response from ${toProvider} to ${fromProvider}`);
+            logger.debug(`[Response Convert] Converting response from ${toProvider} to ${fromProvider}`);
             clientResponse = convertData(nativeResponse, 'response', toProvider, fromProvider, model);
         }
 
@@ -1092,7 +1118,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         // 一元请求成功完成，统计使用次数，错误次数重置为0
         if (providerPoolManager && pooluuid) {
             const customNameDisplay = customName ? `, ${customName}` : '';
-            logger.info(`[Provider Pool] Increasing usage count for ${toProvider} (${pooluuid}${customNameDisplay}) after successful unary request`);
+            logger.debug(`[Provider Pool] Increasing usage count for ${toProvider} (${pooluuid}${customNameDisplay}) after successful unary request`);
             providerPoolManager.markProviderHealthy(toProvider, {
                 uuid: pooluuid
             });
@@ -1211,51 +1237,64 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         // 凭证已被标记为不健康后，尝试切换到新凭证重试
         // 不再依赖状态码判断，只要凭证被标记不健康且可以重试，就尝试切换
         if (credentialMarkedUnhealthy && currentRetry < maxRetries && providerPoolManager && CONFIG) {
-            // 使用指数退避 + 抖动，避免过短或剧烈波动的等待时间
-            const retryDelay = calculateRetryDelay(currentRetry, 1000, 8000);
-            logger.info(`[Unary Retry] Credential marked unhealthy. Waiting ${retryDelay}ms before retry ${currentRetry + 1}/${maxRetries} with different credential...`);
-            await new Promise(resolve => setTimeout(resolve, retryDelay));
-            
-            try {
-                // 动态导入以避免循环依赖
-                const { getApiServiceWithFallback } = await import('../services/service-manager.js');
-                const prevExcludeUuids = Array.isArray(retryContext?.excludeUuids) ? retryContext.excludeUuids : [];
-                const currentExcludeUuids = pooluuid ? [...new Set([...prevExcludeUuids, pooluuid])] : prevExcludeUuids;
-                // 使用 acquireSlot: true 以占用新凭证的并发插槽，并排除已失败节点
-                const result = await getApiServiceWithFallback(CONFIG, model, { acquireSlot: true, excludeUuids: currentExcludeUuids });
+            const prevExcludeUuids = Array.isArray(retryContext?.excludeUuids) ? retryContext.excludeUuids : [];
+            const currentExcludeUuids = pooluuid ? [...new Set([...prevExcludeUuids, pooluuid])] : prevExcludeUuids;
+            const isDefinitiveFail = error.isDefinitiveAuthFailure === true || status === 401;
+            const hasAlternative = typeof providerPoolManager.hasHealthyAlternative === 'function'
+                ? providerPoolManager.hasHealthyAlternative(toProvider, currentExcludeUuids)
+                : true;
+
+            if (isDefinitiveFail && !hasAlternative) {
+                logger.warn(`[Unary Retry] Skipping retry: no healthy alternative credential available for ${toProvider}.`);
+            } else {
+                // 使用指数退避 + 抖动，避免过短或剧烈波动的等待时间
+                const retryDelay = calculateRetryDelay(currentRetry, 1000, 8000);
+                logger.info(`[Unary Retry] Credential marked unhealthy. Waiting ${retryDelay}ms before retry ${currentRetry + 1}/${maxRetries} with different credential...`);
+                await new Promise(resolve => setTimeout(resolve, retryDelay));
                 
-                if (result && result.service) {
-                    logger.info(`[Unary Retry] Switched to new credential: ${result.uuid} (provider: ${result.actualProviderType})`);
+                try {
+                    // 动态导入以避免循环依赖
+                    const { getApiServiceWithFallback } = await import('../services/service-manager.js');
+                    // 使用 acquireSlot: true 以占用新凭证的并发插槽，并排除已失败节点
+                    const result = await getApiServiceWithFallback(CONFIG, model, {
+                        acquireSlot: true,
+                        excludeUuids: currentExcludeUuids,
+                        strictExclude: isDefinitiveFail
+                    });
                     
-                    // 使用新服务重试
-                    const newRetryContext = {
-                        ...retryContext,
-                        CONFIG,
-                        currentRetry: currentRetry + 1,
-                        maxRetries,
-                        excludeUuids: currentExcludeUuids
-                    };
-                    
-                    // 递归调用，使用新的服务
-                    return await handleUnaryRequest(
-                        res,
-                        result.service,
-                        result.actualModel || model,
-                        requestBody,
-                        fromProvider,
-                        result.actualProviderType || toProvider,
-                        PROMPT_LOG_MODE,
-                        PROMPT_LOG_FILENAME,
-                        providerPoolManager,
-                        result.uuid,
-                        result.serviceConfig?.customName || customName,
-                        newRetryContext
-                    );
-                } else {
-                    logger.info(`[Unary Retry] No healthy credential available for retry.`);
+                    if (result && result.service) {
+                        logger.info(`[Unary Retry] Switched to new credential: ${result.uuid} (provider: ${result.actualProviderType})`);
+                        
+                        // 使用新服务重试
+                        const newRetryContext = {
+                            ...retryContext,
+                            CONFIG,
+                            currentRetry: currentRetry + 1,
+                            maxRetries,
+                            excludeUuids: currentExcludeUuids
+                        };
+                        
+                        // 递归调用，使用新的服务
+                        return await handleUnaryRequest(
+                            res,
+                            result.service,
+                            result.actualModel || model,
+                            requestBody,
+                            fromProvider,
+                            result.actualProviderType || toProvider,
+                            PROMPT_LOG_MODE,
+                            PROMPT_LOG_FILENAME,
+                            providerPoolManager,
+                            result.uuid,
+                            result.serviceConfig?.customName || customName,
+                            newRetryContext
+                        );
+                    } else {
+                        logger.info(`[Unary Retry] No healthy credential available for retry.`);
+                    }
+                } catch (retryError) {
+                    logger.error(`[Unary Retry] Failed to get alternative service:`, retryError.message);
                 }
-            } catch (retryError) {
-                logger.error(`[Unary Retry] Failed to get alternative service:`, retryError.message);
             }
         }
 
@@ -1358,7 +1397,7 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         if (result.isFallback) {
             logger.info(`[Content Generation] Fallback activated: ${CONFIG.MODEL_PROVIDER} -> ${toProvider} (uuid: ${actualUuid})`);
         } else {
-            logger.info(`[Content Generation] Selected service adapter based on model: ${model}`);
+            logger.debug(`[Content Generation] Selected service adapter based on model: ${model} (${toProvider}/${actualUuid ? String(actualUuid).slice(0, 8) : 'default'})`);
         }
     }
 
@@ -1378,7 +1417,7 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
 
     // fs.writeFile('originalRequestBody'+Date.now()+'.json', JSON.stringify(originalRequestBody));
     if (getProtocolPrefix(fromProvider) !== getProtocolPrefix(toProvider)) {
-        logger.info(`[Request Convert] Converting request from ${fromProvider} to ${toProvider}`);
+        logger.debug(`[Request Convert] Converting request from ${fromProvider} to ${toProvider}`);
         const preConvertBody = processedRequestBody;
         processedRequestBody = convertData(preConvertBody, 'request', fromProvider, toProvider);
 
@@ -1394,28 +1433,32 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
             }
         });
     } else {
-        logger.info(`[Request Convert] Request format matches backend provider. No conversion needed.`);
+        logger.debug(`[Request Convert] Request format matches backend provider. No conversion needed.`);
     }
     
     // 为 forward provider 添加原始请求路径作为 endpoint
     if (requestPath && getProtocolPrefix(toProvider) === MODEL_PROTOCOL_PREFIX.FORWARD) {
-        logger.info(`[Forward API] Request path: ${requestPath}`);
+        logger.debug(`[Forward API] Request path: ${requestPath}`);
         processedRequestBody.endpoint = requestPath;
     }
 
     // 3. Apply system prompt from file if configured.
     processedRequestBody = await _applySystemPromptFromFile(CONFIG, processedRequestBody, toProvider);
-    await _manageSystemPrompt(processedRequestBody, toProvider);
+    // 默认关闭每请求 fetch_system_prompt.txt 落盘（仅调试配置 FETCH_SYSTEM_PROMPT_ENABLED=true 时异步执行），消除 ~50MB/5d 无效写盘
+    if (CONFIG.FETCH_SYSTEM_PROMPT_ENABLED === true) {
+        await _manageSystemPrompt(processedRequestBody, toProvider);
+    }
 
-    // 4. Log the incoming prompt (after potential conversion to the backend's format).
-    const promptText = extractPromptText(processedRequestBody, toProvider);
-    
     // 4.1. 应用自定义模型参数 (温度、最大长度等)
     if (customModelConfig) {
         _applyCustomModelParameters(processedRequestBody, customModelConfig, toProvider);
     }
 
-    await logConversation('input', promptText, CONFIG.PROMPT_LOG_MODE, PROMPT_LOG_FILENAME);
+    // 4. Log the incoming prompt only when prompt logging is enabled
+    if (CONFIG.PROMPT_LOG_MODE && CONFIG.PROMPT_LOG_MODE !== 'none') {
+        const promptText = extractPromptText(processedRequestBody, toProvider);
+        await logConversation('input', promptText, CONFIG.PROMPT_LOG_MODE, PROMPT_LOG_FILENAME);
+    }
     
     // 5. Call the appropriate stream or unary handler, passing the provider info.
     // 创建重试上下文，包含 CONFIG 以便在认证错误时切换凭证重试

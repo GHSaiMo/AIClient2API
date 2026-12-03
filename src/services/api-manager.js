@@ -110,31 +110,27 @@ export async function handleAPIRequests(method, path, req, res, currentConfig, a
 export function initializeAPIManagement(services) {
     const providerPoolManager = getProviderPoolManager();
     return async function heartbeatAndRefreshToken() {
-        logger.info(`[Heartbeat] Server is running. Current time: ${new Date().toLocaleString()}`, Object.keys(services));
-        // 循环遍历所有已初始化的服务适配器，并尝试刷新令牌
-        // if (getProviderPoolManager()) {
-        //     await getProviderPoolManager().performInitialHealthChecks(); // 定期执行健康检查
-        // }
+        logger.debug(`[Heartbeat] Server is running. Current time: ${new Date().toLocaleString()}`);
+        // 号池模式优先按凭据实际过期时间精准巡检刷新，避免未过期节点无意义排队与冷过期阻塞
+        if (providerPoolManager && typeof providerPoolManager.checkAndRefreshExpiringNodes === 'function') {
+            try {
+                await providerPoolManager.checkAndRefreshExpiringNodes();
+            } catch (error) {
+                logger.error(`[Token Refresh Error] Pool expiring check failed: ${error.message}`);
+            }
+        }
         for (const providerKey in services) {
             const serviceAdapter = services[providerKey];
+            // 号池节点已由 checkAndRefreshExpiringNodes 按实际过期时间管理，仅对非号池单实例执行兜底刷新
+            if (serviceAdapter.config?.uuid && providerPoolManager) {
+                continue;
+            }
             try {
-                // For pooled providers, refreshToken should be handled by individual instances
-                // For single instances, this remains relevant
-                if (serviceAdapter.config?.uuid && providerPoolManager) {
-                    providerPoolManager._enqueueRefresh(serviceAdapter.config.MODEL_PROVIDER, {
-                        config: serviceAdapter.config,
-                        uuid: serviceAdapter.config.uuid
-                    });
-                } else {
+                if (typeof serviceAdapter.refreshToken === 'function') {
                     await serviceAdapter.refreshToken();
                 }
-                // logger.info(`[Token Refresh] Refreshed token for ${providerKey}`);
             } catch (error) {
                 logger.error(`[Token Refresh Error] Failed to refresh token for ${providerKey}: ${error.message}`);
-                // 如果是号池中的某个实例刷新失败，这里需要捕获并更新其状态
-                // 现有的 serviceInstances 存储的是每个配置对应的单例，而非池中的成员
-                // 这意味着如果一个池成员的 token 刷新失败，需要找到它并更新其在 poolManager 中的状态
-                // 暂时通过捕获错误日志来发现问题，更精细的控制需要在 refreshToken 中抛出更多信息
             }
         }
     };
@@ -223,7 +219,8 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
         prevExcludeUuids = Array.isArray(retryContext?.excludeUuids) ? retryContext.excludeUuids : [];
         const result = await getApiServiceWithFallback(CONFIG, model, {
             acquireSlot: shouldUsePool,
-            excludeUuids: prevExcludeUuids
+            excludeUuids: prevExcludeUuids,
+            strictExclude: retryContext?.strictExclude === true
         });
         const service = result.service;
 
@@ -337,7 +334,7 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
         // 生图请求成功完成，统计使用次数，错误次数重置为0
         if (providerPoolManager && slotUuid) {
             const customNameDisplay = CONFIG.customName ? `, ${CONFIG.customName}` : '';
-            logger.info(`[Provider Pool] Increasing usage count for ${slotProviderType} (${slotUuid}${customNameDisplay}) after successful image generation`);
+            logger.debug(`[Provider Pool] Increasing usage count for ${slotProviderType} (${slotUuid}${customNameDisplay}) after successful image generation`);
             providerPoolManager.markProviderHealthy(slotProviderType, {
                 uuid: slotUuid
             });
@@ -384,6 +381,10 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
                     logger.warn(`[Provider Pool] Grok session failure (403) for ${slotProviderType} (${slotUuid}). Marking as unhealthy: ${error.message}`);
                     providerPoolManager.markProviderUnhealthyImmediately(slotProviderType, {uuid: slotUuid}, error.message);
                     credentialMarkedUnhealthy = true;
+                } else if (error.isDefinitiveAuthFailure === true || error.response?.status === 401 || error.status === 401) {
+                    logger.warn(`[Provider Pool] Definitive auth failure for ${slotProviderType} (${slotUuid}). Marking as unhealthy immediately: ${error.message}`);
+                    providerPoolManager.markProviderUnhealthyImmediately(slotProviderType, {uuid: slotUuid}, error.message);
+                    credentialMarkedUnhealthy = true;
                 } else if (error.response?.status !== 400 && error.response?.status !== 404 && error.status !== 400 && error.status !== 404) {
                     logger.info(`[Provider Pool] Marking ${slotProviderType} as unhealthy due to image generation error (status: ${error.response?.status || error.status || 'unknown'})`);
                     providerPoolManager.markProviderUnhealthy(slotProviderType, {uuid: slotUuid}, error.message);
@@ -397,22 +398,32 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
         }
 
         if (credentialMarkedUnhealthy && currentRetry < maxRetries && providerPoolManager && CONFIG) {
-            const retryDelay = calculateRetryDelay(currentRetry, 1000, 8000);
-            logger.info(`[Image Generation Retry] Credential marked unhealthy. Waiting ${retryDelay}ms before retry ${currentRetry + 1}/${maxRetries} with different credential...`);
-            await new Promise(resolve => setTimeout(resolve, retryDelay));
-
             const currentExcludeUuids = slotUuid ? [...new Set([...prevExcludeUuids, slotUuid])] : prevExcludeUuids;
-            try {
-                return await handleImageGenerationRequest(req, res, CONFIG, providerPoolManager, {
-                    ...retryContext,
-                    CONFIG,
-                    currentRetry: currentRetry + 1,
-                    maxRetries,
-                    excludeUuids: currentExcludeUuids,
-                    parsedBody: {model, n, response_format, size, virtualOpenAIRequest}
-                });
-            } catch (retryError) {
-                logger.error('[Image Generation Retry] Failed to get alternative service:', retryError.message);
+            const isDefinitiveFail = error.isDefinitiveAuthFailure === true || error.response?.status === 401 || error.status === 401;
+            const hasAlternative = typeof providerPoolManager.hasHealthyAlternative === 'function'
+                ? providerPoolManager.hasHealthyAlternative(slotProviderType || CONFIG.MODEL_PROVIDER, currentExcludeUuids)
+                : true;
+
+            if (isDefinitiveFail && !hasAlternative) {
+                logger.warn(`[Image Generation Retry] Skipping retry: no alternative healthy credential available for ${slotProviderType || CONFIG.MODEL_PROVIDER} after definitive auth failure.`);
+            } else {
+                const retryDelay = calculateRetryDelay(currentRetry, 1000, 8000);
+                logger.info(`[Image Generation Retry] Credential marked unhealthy. Waiting ${retryDelay}ms before retry ${currentRetry + 1}/${maxRetries} with different credential...`);
+                await new Promise(resolve => setTimeout(resolve, retryDelay));
+
+                try {
+                    return await handleImageGenerationRequest(req, res, CONFIG, providerPoolManager, {
+                        ...retryContext,
+                        CONFIG,
+                        currentRetry: currentRetry + 1,
+                        maxRetries,
+                        excludeUuids: currentExcludeUuids,
+                        strictExclude: isDefinitiveFail,
+                        parsedBody: {model, n, response_format, size, virtualOpenAIRequest}
+                    });
+                } catch (retryError) {
+                    logger.error('[Image Generation Retry] Failed to get alternative service:', retryError.message);
+                }
             }
         }
 

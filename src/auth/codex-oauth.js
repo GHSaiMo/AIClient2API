@@ -23,6 +23,20 @@ const CODEX_OAUTH_CONFIG = {
     logPrefix: '[Codex Auth]'
 };
 
+export function isPermanentCodexRefreshError(error) {
+    if (!error) return false;
+    if (error.isDefinitiveAuthFailure === true) return true;
+    const status = error.response?.status || error.status;
+    const rawData = typeof error.response?.data === 'string'
+        ? error.response.data
+        : JSON.stringify(error.response?.data || '');
+    const combined = `${error.message || ''} ${rawData}`.toLowerCase();
+    if (/invalid_grant|invalid grant|refresh_token_reused|already been used|invalid refresh token|token has been revoked|please try signing in again/i.test(combined)) {
+        return true;
+    }
+    return status === 400 || status === 401;
+}
+
 /**
  * 活动的服务器实例管理（与 gemini-oauth 一致）
  */
@@ -446,6 +460,7 @@ class CodexAuth {
                     refresh_token: refreshToken
                 }).toString(),
                 {
+                    ignoreClientAbort: true,
                     headers: {
                         'Content-Type': 'application/x-www-form-urlencoded',
                         'Accept': 'application/json'
@@ -468,7 +483,14 @@ class CodexAuth {
             };
         } catch (error) {
             logger.error(`${CODEX_OAUTH_CONFIG.logPrefix} Token refresh failed:`, error.response?.data || error.message);
-            throw new Error(`Failed to refresh tokens: ${error.response?.data?.error_description || error.message}`);
+            const detail = error.response?.data?.error?.message || error.response?.data?.error_description || error.message;
+            const refreshErr = new Error(`Failed to refresh tokens: ${detail}`);
+            refreshErr.status = error.response?.status || error.status;
+            refreshErr.response = error.response;
+            if (isPermanentCodexRefreshError(error) || isPermanentCodexRefreshError(refreshErr)) {
+                refreshErr.isDefinitiveAuthFailure = true;
+            }
+            throw refreshErr;
         }
     }
 
@@ -867,6 +889,12 @@ export async function refreshCodexTokensWithRetry(refreshToken, config = {}, max
             return await auth.refreshTokens(refreshToken);
         } catch (error) {
             lastError = error;
+            // 永久性 OAuth 失效（如 refresh_token_reused / invalid_grant）立即短路，避免无意义 3 次退避重试
+            if (isPermanentCodexRefreshError(error)) {
+                error.isDefinitiveAuthFailure = true;
+                logger.warn(`${CODEX_OAUTH_CONFIG.logPrefix} Permanent token refresh failure detected, aborting retries immediately: ${error.message}`);
+                throw error;
+            }
             logger.warn(`${CODEX_OAUTH_CONFIG.logPrefix} Retry ${i + 1}/${maxRetries} failed:`, error.message);
 
             if (i < maxRetries - 1) {

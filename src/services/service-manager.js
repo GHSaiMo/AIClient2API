@@ -20,6 +20,31 @@ import { MODEL_PROVIDER } from '../utils/constants.js';
 let providerPoolManager = null;
 
 /**
+ * 高性能浅合并全局配置与选中节点配置：
+ * 彻底跳过 35KB+ 的 providerPools 整树深拷贝，消除每请求 CPU/GC 抖动
+ */
+function mergeProviderNodeConfig(config, selectedProviderConfig, extraOverrides = null) {
+    const { providerPools: _omitPools, ...baseConfig } = config || {};
+    const merged = {
+        ...baseConfig,
+        ...(selectedProviderConfig || {}),
+        ...(extraOverrides || {}),
+    };
+    if (
+        baseConfig.customHeaders &&
+        selectedProviderConfig?.customHeaders &&
+        typeof baseConfig.customHeaders === 'object' &&
+        typeof selectedProviderConfig.customHeaders === 'object'
+    ) {
+        merged.customHeaders = {
+            ...baseConfig.customHeaders,
+            ...selectedProviderConfig.customHeaders,
+        };
+    }
+    return merged;
+}
+
+/**
  * 扫描 configs 目录并自动关联未关联的配置文件到对应的提供商
  * @param {Object} config - 服务器配置对象
  * @param {Object} options - 可选参数
@@ -385,12 +410,10 @@ export async function initApiService(config, isReady = false) {
                 }
                 
                 try {
-                    // 合并全局配置和节点配置
-                    const nodeConfig = deepmerge(config, {
-                        ...providerConfig,
+                    // 合并全局配置和节点配置（跳过 providerPools 避免无意义深拷贝）
+                    const nodeConfig = mergeProviderNodeConfig(config, providerConfig, {
                         MODEL_PROVIDER: providerType
                     });
-                    delete nodeConfig.providerPools; // 移除 providerPools 避免递归
                     
                     // 初始化服务适配器
                     getServiceAdapter(nodeConfig);
@@ -483,13 +506,12 @@ export async function getApiService(config, requestedModel = null, options = {})
         // selectProvider 现在是异步的，使用链式锁确保并发安全
         const selectedProviderConfig = await providerPoolManager.selectProvider(config.MODEL_PROVIDER, actualModelName, { ...options, skipUsageCount: true });
         if (selectedProviderConfig) {
-            // 合并选中的提供者配置到当前请求的 config 中
-            serviceConfig = deepmerge(config, selectedProviderConfig);
-            delete serviceConfig.providerPools; // 移除 providerPools 属性
+            // 合并选中的提供者配置到当前请求的 config 中（零深拷贝，跳过 providerPools）
+            serviceConfig = mergeProviderNodeConfig(config, selectedProviderConfig);
             config.uuid = serviceConfig.uuid;
             config.customName = serviceConfig.customName;
             const customNameDisplay = serviceConfig.customName ? ` (${serviceConfig.customName})` : '';
-            logger.info(`[API Service] Using pooled configuration for ${config.MODEL_PROVIDER}: ${serviceConfig.uuid}${customNameDisplay}${actualModelName ? ` (model: ${actualModelName})` : ''}`);
+            logger.debug(`[API Service] Using pooled configuration for ${config.MODEL_PROVIDER}: ${serviceConfig.uuid}${customNameDisplay}${actualModelName ? ` (model: ${actualModelName})` : ''}`);
         } else {
             const errorMsg = `[API Service] No healthy provider found in pool for ${config.MODEL_PROVIDER}${actualModelName ? ` supporting model: ${actualModelName}` : ''}`;
             logger.error(errorMsg);
@@ -550,9 +572,8 @@ export async function getApiServiceWithFallback(config, requestedModel = null, o
         if (selectedResult) {
             const { config: selectedProviderConfig, actualProviderType: selectedType, isFallback: fallbackUsed, actualModel: fallbackModel } = selectedResult;
             
-            // 合并选中的提供者配置到当前请求的 config 中
-            serviceConfig = deepmerge(config, selectedProviderConfig);
-            delete serviceConfig.providerPools;
+            // 合并选中的提供者配置到当前请求的 config 中（零深拷贝，跳过 providerPools）
+            serviceConfig = mergeProviderNodeConfig(config, selectedProviderConfig);
             
             actualProviderType = selectedType;
             isFallback = fallbackUsed;

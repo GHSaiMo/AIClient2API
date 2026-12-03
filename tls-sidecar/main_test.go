@@ -1,8 +1,13 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -54,5 +59,40 @@ func TestHTTP11ConnectionReuseAndHeaderStripping(t *testing.T) {
 
 	if atomic.LoadInt32(&hits) != 10 {
 		t.Fatalf("expected 10 upstream hits, got %d", hits)
+	}
+}
+
+func TestClientContextErrorDetectionAndTransientHandshake(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if !isClientContextError(ctx, errors.New("any error")) {
+		t.Fatalf("expected canceled ctx to be detected as client context error")
+	}
+	if !isClientContextError(context.Background(), fmt.Errorf("wrapped: %w", context.Canceled)) {
+		t.Fatalf("expected wrapped context.Canceled to be detected as client context error")
+	}
+	if isClientContextError(context.Background(), io.EOF) {
+		t.Fatalf("did not expect plain io.EOF to be treated as client context error")
+	}
+
+	if !isTransientHandshakeError(fmt.Errorf("utls handshake failed: %w", io.EOF)) {
+		t.Fatalf("expected utls EOF to be transient handshake error")
+	}
+	if isTransientHandshakeError(errors.New("x509: certificate signed by unknown authority")) {
+		t.Fatalf("did not expect cert error to be transient handshake error")
+	}
+
+	u, _ := url.Parse("socks5://127.0.0.1:7898")
+	d1, err := getCachedSocksDialer("socks5://127.0.0.1:7898", u)
+	if err != nil {
+		t.Fatalf("getCachedSocksDialer failed: %v", err)
+	}
+	d2, err := getCachedSocksDialer("socks5://127.0.0.1:7898", u)
+	if err != nil {
+		t.Fatalf("getCachedSocksDialer second call failed: %v", err)
+	}
+	if d1 != d2 {
+		t.Fatalf("expected cached SOCKS5 dialer instance reuse")
 	}
 }

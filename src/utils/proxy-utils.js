@@ -323,8 +323,9 @@ export function getUndiciDispatcherForUrl(proxyUrl, sourceDisplay = '') {
             // HTTP/HTTPS 代理：直接使用 Undici 原生 ProxyAgent
             dispatcher = new UndiciProxyAgent({
                 uri: cleanUrl,
-                keepAliveTimeout: 30000,
-                keepAliveMaxTimeout: 60000,
+                keepAliveTimeout: 15000,
+                keepAliveMaxTimeout: 45000,
+                connections: 64,
             });
         } else if (protocol.startsWith('socks')) {
             // SOCKS 代理：通过 socks-proxy-agent 建立 TCP 隧道并桥接给 Undici Agent
@@ -349,8 +350,9 @@ export function getUndiciDispatcherForUrl(proxyUrl, sourceDisplay = '') {
                         cb(err);
                     }
                 },
-                keepAliveTimeout: 30000,
-                keepAliveMaxTimeout: 60000,
+                keepAliveTimeout: 15000,
+                keepAliveMaxTimeout: 45000,
+                connections: 64,
             });
         } else {
             logger.warn(`[Proxy] Unsupported proxy protocol for Undici: ${protocol}`);

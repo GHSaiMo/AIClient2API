@@ -88,10 +88,10 @@ function getLocalDispatcher() {
 }
 
 // 直连（无代理）默认 Dispatcher：undici 默认 keepAliveTimeout 仅 4s，低频请求每次都要重新握手 TLS
+// 注意：在 Bun 环境下 `import { fetch } from 'undici'` 仍走 undici JS 栈（非 globalThis.fetch），同样需要长连接 Dispatcher
 let defaultDispatcherInstance = null;
 
 function getDefaultDispatcher() {
-    if (isBun) return undefined; // Bun 走原生 fetch，保持原行为
     if (!defaultDispatcherInstance) {
         defaultDispatcherInstance = new UndiciAgent({
             keepAliveTimeout: 30000,
@@ -457,7 +457,46 @@ export class UndiciHttpClient {
 
         const contextAbortSignal = !options.ignoreClientAbort ? requestContext.get('upstreamAbortSignal') : null;
         const effectiveCustomSignal = customSignal || contextAbortSignal || undefined;
-        const signal = this._resolveSignal(effectiveCustomSignal, effectiveTimeout);
+
+        // 关键修复：流式请求的 dynamic timeout 仅用于首包/响应头（TTFB）熔断，
+        // 拿到响应头后立即清除定时器，流式传输阶段交由 lines() 的 per-chunk idleTimeoutMs 守护，
+        // 彻底避免 90s 总时长硬切正在稳定输出的长回复（如 Codex 长上下文流式响应）。
+        const headerTimeoutController = new AbortController();
+        let headerTimedOut = false;
+        let headerTimer = null;
+        if (effectiveTimeout && effectiveTimeout > 0) {
+            headerTimer = setTimeout(() => {
+                headerTimedOut = true;
+                const timeoutErr = new Error(`Stream response headers timed out after ${effectiveTimeout}ms`);
+                timeoutErr.name = 'TimeoutError';
+                timeoutErr.code = 23;
+                headerTimeoutController.abort(timeoutErr);
+            }, effectiveTimeout);
+            headerTimer.unref?.();
+        }
+
+        let signal;
+        let cleanupSignalBridge = null;
+        if (!effectiveCustomSignal) {
+            signal = headerTimeoutController.signal;
+        } else if (typeof AbortSignal.any === 'function') {
+            signal = AbortSignal.any([effectiveCustomSignal, headerTimeoutController.signal]);
+        } else {
+            const bridge = new AbortController();
+            const onCustomAbort = () => !bridge.signal.aborted && bridge.abort(effectiveCustomSignal.reason);
+            const onHeaderAbort = () => !bridge.signal.aborted && bridge.abort(headerTimeoutController.signal.reason);
+            if (effectiveCustomSignal.aborted) {
+                bridge.abort(effectiveCustomSignal.reason);
+            } else {
+                effectiveCustomSignal.addEventListener('abort', onCustomAbort, { once: true });
+                headerTimeoutController.signal.addEventListener('abort', onHeaderAbort, { once: true });
+                cleanupSignalBridge = () => {
+                    headerTimeoutController.signal.removeEventListener('abort', onHeaderAbort);
+                };
+            }
+            signal = bridge.signal;
+        }
+
         let reqBody = explicitBody !== null ? explicitBody : data;
         if (reqBody !== null && typeof reqBody !== 'string' && !(reqBody instanceof ArrayBuffer) && !ArrayBuffer.isView(reqBody)) {
             reqBody = JSON.stringify(reqBody);
@@ -488,7 +527,7 @@ export class UndiciHttpClient {
             response = await fetch(fullUrl, fetchOptions);
         } catch (error) {
             const isClientAbort = Boolean(effectiveCustomSignal?.aborted);
-            const isTimeout = !isClientAbort && (error.name === 'TimeoutError' || error.code === 23 || (error.name === 'AbortError' && signal.aborted && signal.reason?.name === 'TimeoutError'));
+            const isTimeout = !isClientAbort && (headerTimedOut || error.name === 'TimeoutError' || error.code === 23 || (error.name === 'AbortError' && signal.aborted && signal.reason?.name === 'TimeoutError'));
             const isAbort = isClientAbort || error.name === 'AbortError' || error.code === 20;
 
             let errorCode = error.code;
@@ -512,6 +551,14 @@ export class UndiciHttpClient {
                 httpErr.skipErrorCount = true;
             }
             throw httpErr;
+        } finally {
+            if (headerTimer) {
+                clearTimeout(headerTimer);
+                headerTimer = null;
+            }
+            if (cleanupSignalBridge) {
+                cleanupSignalBridge();
+            }
         }
 
         const resHeaders = {};

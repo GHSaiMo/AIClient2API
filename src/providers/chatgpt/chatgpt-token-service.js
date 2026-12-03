@@ -28,7 +28,7 @@ function normalizeRequestConfig(configOrProxy = null) {
     };
 }
 
-function buildChatGPTRequestOptions(url, { method = 'GET', headers = {}, data = null, timeout = 30000 } = {}, configOrProxy = null) {
+function buildChatGPTRequestOptions(url, { method = 'GET', headers = {}, data = null, timeout = 30000, ignoreClientAbort = false } = {}, configOrProxy = null) {
     const config = normalizeRequestConfig(configOrProxy);
     const providerType = config.MODEL_PROVIDER || MODEL_PROVIDER.CHATGPT_WEB;
     const reqOptions = {
@@ -37,6 +37,7 @@ function buildChatGPTRequestOptions(url, { method = 'GET', headers = {}, data = 
         headers: { ...headers },
         ...(data !== null ? { data } : {}),
         timeout,
+        ...(ignoreClientAbort ? { ignoreClientAbort: true } : {}),
     };
     configureUndiciTLSSidecar(reqOptions, config, providerType, CHATGPT_BASE_URL);
     if (!reqOptions.dispatcher && typeof configOrProxy === 'string' && configOrProxy) {
@@ -115,6 +116,7 @@ export async function refreshAccessToken(refreshToken, configOrProxy = null) {
                 refresh_token: refreshToken,
             },
             timeout: 30000,
+            ignoreClientAbort: true,
         },
         configOrProxy
     );
@@ -161,6 +163,7 @@ export async function refreshSessionFromCookies(cookieHeader, configOrProxy = nu
                 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
             },
             timeout: 30000,
+            ignoreClientAbort: true,
         },
         configOrProxy
     );

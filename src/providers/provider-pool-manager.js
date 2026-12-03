@@ -97,13 +97,19 @@ export class ProviderPoolManager {
         this.logLevel = options.logLevel || 'info'; // 'debug', 'info', 'warn', 'error'
         
         // 添加防抖机制，避免频繁的文件 I/O 操作
-        this.saveDebounceTime = options.saveDebounceTime || 1000; // 默认1秒防抖
-        this.saveMaxWaitTime = options.saveMaxWaitTime || 5000; // 持续有更新时，最迟 5 秒必须落盘
-        this.selectionSaveDebounceTime = options.selectionSaveDebounceTime || 3000; // 选号产生的 lastUsed/usageCount 更新不紧急
+        // 区分紧急状态变更（不健康/禁用/刷新/恢复等）与常规统计更新（lastUsed/usageCount）
+        this.saveDebounceTime = options.saveDebounceTime || 1000; // 紧急状态变更默认 1 秒防抖
+        this.saveMaxWaitTime = options.saveMaxWaitTime || 5000; // 紧急变更最迟 5 秒落盘
+        this.selectionSaveDebounceTime = options.selectionSaveDebounceTime || 30000; // 常规选号/计数更新 30 秒防抖
+        this.statsSaveMaxWaitTime = options.statsSaveMaxWaitTime || 60000; // 常规统计更新最迟 60 秒落盘（关闭时强制冲刷）
         this.saveTimer = null;
         this.saveDeadline = 0;
         this.firstPendingAt = 0;
+        this.hasUrgentPendingSave = false;
+        this.disablePersistence = options.disablePersistence === true;
+        this._blockDefaultTestFileWrite = Boolean(process.env.JEST_WORKER_ID || process.env.NODE_ENV === 'test') && !this.globalConfig?.PROVIDER_POOLS_FILE_PATH;
         this.pendingSaves = new Set(); // 记录待保存的 providerType
+        this._providerIndex = new Map(); // O(1) UUID 查找索引: providerType -> Map<uuid, providerStatus>
         
         // Fallback 链配置
         this.fallbackChain = options.globalConfig?.providerFallbackChain || {};
@@ -169,8 +175,15 @@ export class ProviderPoolManager {
             for (const providerStatus of providers) {
                 const config = providerStatus.config;
                 
-                // 排除禁用的节点（不健康节点也应允许尝试刷新以恢复健康）
+                // 排除禁用的节点（不健康节点也应允许尝试刷新以恢复健康，但永久失效凭据不再反复刷错）
                 if (config.isDisabled) continue;
+                if (
+                    !config.isHealthy &&
+                    /definitive failure|already been used|invalid_grant|invalid refresh token|bad credentials/i.test(String(config.lastErrorMessage || ''))
+                ) {
+                    this._log('debug', `Skipping scheduled expiry refresh for definitively invalid node ${this._getDisplayName(config)} (${providerType})`);
+                    continue;
+                }
 
                 // 根据 providerType 确定配置文件路径字段名
                 let configPath = null;
@@ -200,15 +213,18 @@ export class ProviderPoolManager {
                     try {
                         const fileContent = await fs.promises.readFile(configPath, 'utf-8');
                         const credData = JSON.parse(fileContent);
-                        const rawExpiryTime = credData.expiry_date ?? credData.expiry ?? credData.expires_at ?? credData.expiresAt;
+                        const rawExpiryTime = credData.expiry_date ?? credData.expiry ?? credData.expired ?? credData.expires_at ?? credData.expiresAt;
                         let expiryTime = null;
                         if (typeof rawExpiryTime === 'number') {
-                            expiryTime = rawExpiryTime;
+                            expiryTime = rawExpiryTime > 0 && rawExpiryTime < 1e12 ? rawExpiryTime * 1000 : rawExpiryTime;
                         } else if (typeof rawExpiryTime === 'string') {
                             const parsedDate = Date.parse(rawExpiryTime);
-                            expiryTime = Number.isNaN(parsedDate) ? Number(rawExpiryTime) : parsedDate;
+                            const parsedNum = Number.isNaN(parsedDate) ? Number(rawExpiryTime) : parsedDate;
+                            expiryTime = Number.isFinite(parsedNum) && parsedNum > 0 && parsedNum < 1e12 ? parsedNum * 1000 : parsedNum;
                         }
-                        const nearExpiryMs = (this.globalConfig?.CRON_NEAR_MINUTES || 10) * 60 * 1000;
+                        const cronMinutes = Number(this.globalConfig?.CRON_NEAR_MINUTES) || 15;
+                        // 提前刷新窗口必须大于巡检周期（至少 cronMinutes + 10 分钟），避免两次巡检间隙过期落入同步阻塞
+                        const nearExpiryMs = Math.max(cronMinutes + 10, 20) * 60 * 1000;
                         if (!Number.isFinite(expiryTime)) {
                             // 凭据文件缺少 expiry 字段，无法判断是否快过期，作为安全措施强制刷新
                             this._log('warn', `Node ${this._getDisplayName(config)} (${providerType}) has no expiry field. Forcing refresh as safety measure...`);
@@ -336,6 +352,7 @@ export class ProviderPoolManager {
             this.refreshBufferTimers[providerType] = setTimeout(() => {
                 this._flushRefreshBuffer(providerType);
             }, this.bufferDelay);
+            this.refreshBufferTimers[providerType].unref?.();
         }
     }
 
@@ -576,7 +593,7 @@ export class ProviderPoolManager {
                 config.errorCount = (config.errorCount || 0) + 1;
 
                 const isDefinitive = error.isDefinitiveAuthFailure === true ||
-                    /bad credentials|invalid_grant|invalid grant|unauthorized/i.test(String(error?.message || ''));
+                    /bad credentials|invalid_grant|invalid grant|unauthorized|already been used|invalid refresh token|refresh_token_reused/i.test(String(error?.message || ''));
 
                 // 刷新重试次数达到上限（5次）或明确凭据致命失效时，立即标记为不健康
                 if (config.refreshCount >= 5 || isDefinitive) {
@@ -817,13 +834,44 @@ export class ProviderPoolManager {
     }
 
     /**
-     * 查找指定的 provider
+     * 检查指定提供商池（或配置了 fallback chain/model mapping）是否存在除 excludeUuids 之外的其它健康可用节点
+     * 用于避免单节点池在确定性失败后无意义 sleep 重试同一节点
+     */
+    hasHealthyAlternative(providerType, excludeUuids = []) {
+        const excludeSet = excludeUuids instanceof Set
+            ? excludeUuids
+            : new Set(Array.isArray(excludeUuids) ? excludeUuids : (excludeUuids ? [excludeUuids] : []));
+        const pool = this.providerStatus[providerType] || [];
+        for (const p of pool) {
+            if (p.config.isHealthy && !p.config.isDisabled && !p.config.needsRefresh && !excludeSet.has(p.uuid)) {
+                return true;
+            }
+        }
+        const fallbackTypes = this.fallbackChain?.[providerType];
+        if (Array.isArray(fallbackTypes) && fallbackTypes.length > 0) {
+            for (const ft of fallbackTypes) {
+                const fPool = this.providerStatus[ft] || [];
+                if (fPool.some(p => p.config.isHealthy && !p.config.isDisabled && !p.config.needsRefresh && !excludeSet.has(p.uuid))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 查找指定的 provider (O(1) 哈希索引查找)
      * @private
      */
     _findProvider(providerType, uuid) {
         if (!providerType || !uuid) {
             this._log('error', `Invalid parameters: providerType=${providerType}, uuid=${uuid}`);
             return null;
+        }
+        const typeIndex = this._providerIndex.get(providerType);
+        if (typeIndex) {
+            const indexed = typeIndex.get(uuid);
+            if (indexed) return indexed;
         }
         const pool = this.providerStatus[providerType];
         return pool?.find(p => p.uuid === uuid) || null;
@@ -852,9 +900,12 @@ export class ProviderPoolManager {
         const oldFullStatus = this.providerStatus || {};
         const isColdStart = Object.keys(oldFullStatus).length === 0;
         this.providerStatus = {}; // Tracks health and usage for each provider instance
+        this._providerIndex = new Map();
         for (const providerType in this.providerPools) {
             const oldStatus = oldFullStatus[providerType] || [];
             this.providerStatus[providerType] = [];
+            const typeIndex = new Map();
+            this._providerIndex.set(providerType, typeIndex);
             this.roundRobinIndex[providerType] = 0; // Initialize round-robin index for each type
             // 只有在锁不存在时才初始化，避免在运行中被重置导致并发问题
             if (!this._selectionLocks[providerType]) {
@@ -931,7 +982,7 @@ export class ProviderPoolManager {
                     providerConfig.lastErrorMessage = providerConfig.lastErrorMessage || null;
                     providerConfig.customName = providerConfig.customName || null;
 
-                    this.providerStatus[providerType].push({
+                    const statusEntry = {
                         config: providerConfig,
                         uuid: providerConfig.uuid, // Still keep uuid at the top level for easy access
                         type: providerType, // 保存 providerType 引用
@@ -940,7 +991,11 @@ export class ProviderPoolManager {
                             waitingCount: 0,
                             queue: []
                         }
-                    });
+                    };
+                    this.providerStatus[providerType].push(statusEntry);
+                    if (providerConfig.uuid) {
+                        typeIndex.set(providerConfig.uuid, statusEntry);
+                    }
                 } catch (nodeError) {
                     logger.error(`[ProviderPoolManager] Error initializing node for ${providerType}: ${nodeError.message}`);
                 }
@@ -1127,9 +1182,9 @@ export class ProviderPoolManager {
                 const filteredByExclude = availableAndHealthyProviders.filter(p =>
                     !excludeSet.has(p.config?.uuid) && !excludeSet.has(p.uuid)
                 );
-                if (filteredByExclude.length > 0) {
+                if (filteredByExclude.length > 0 || options.strictExclude === true) {
                     availableAndHealthyProviders = filteredByExclude;
-                    this._log('debug', `Excluded ${excludeSet.size} uuid(s) from selection. Remaining: ${filteredByExclude.length}`);
+                    this._log('debug', `Excluded ${excludeSet.size} uuid(s) from selection${options.strictExclude ? ' (strict)' : ''}. Remaining: ${filteredByExclude.length}`);
                 }
             }
         }
@@ -1193,8 +1248,8 @@ export class ProviderPoolManager {
         if (!options.skipUsageCount) {
             selected.config.usageCount++;
         }
-        // 使用防抖保存（文件 I/O 是异步的，但内存已经更新）；选号路径使用更长的防抖窗口，降低整文件写入频率
-        this._debouncedSave(providerType, this.selectionSaveDebounceTime);
+        // 使用防抖保存（文件 I/O 是异步的，但内存已经更新）；选号路径使用常规统计防抖窗口，大幅降低整文件写入频率
+        this._debouncedSave(providerType, this.selectionSaveDebounceTime, this.statsSaveMaxWaitTime);
 
         this._log('debug', `Selected provider for ${providerType} (LRU): ${this._getDisplayName(selected.config)}${requestedModel ? ` for model: ${requestedModel}` : ''}${options.skipUsageCount ? ' (skip usage count)' : ''}`);
         
@@ -1842,11 +1897,14 @@ export class ProviderPoolManager {
         const provider = this._findProvider(providerType, providerConfig.uuid);
         if (provider) {
             const wasHealthy = provider.config.isHealthy;
+            const hadErrors = (provider.config.errorCount || 0) > 0 || Boolean(provider.config.lastErrorTime) || Boolean(provider.config.needsRefresh);
             provider.config.isHealthy = true;
             provider.config.errorCount = 0;
             provider.config.refreshCount = 0;
             provider.config.needsRefresh = false;
-            provider.config.lastRefreshTime = Date.now(); // 标记为健康时也视为刚刷新完成
+            // 注意：不要在普通请求成功时覆写 lastRefreshTime！
+            // lastRefreshTime 仅记录真实 OAuth/Cookie 刷新时间，若在常规请求成功后覆写，
+            // 会触发 markProviderNeedRefresh 的 30s 防重冷却，导致活跃流量下临期节点永远无法后台刷新直至过期阻塞。
             provider.config.lastErrorTime = null;
             provider.config.lastErrorMessage = null;
             provider.config._lastSelectionSeq = 0;
@@ -1870,9 +1928,14 @@ export class ProviderPoolManager {
                 this._logHealthStatusChange(providerType, provider.config, 'unhealthy', 'healthy', null);
             }
             
-            this._log('info', `Marked provider as healthy: ${this._getDisplayName(provider.config)} for type ${providerType}${resetUsageCount ? ' (usage count reset)' : ''}`);
-            
-            this._debouncedSave(providerType);
+            const isStateTransition = !wasHealthy || hadErrors || resetUsageCount || Boolean(healthCheckModel);
+            if (isStateTransition) {
+                this._log('info', `Marked provider as healthy: ${this._getDisplayName(provider.config)} for type ${providerType}${resetUsageCount ? ' (usage count reset)' : ''}`);
+                this._debouncedSave(providerType);
+            } else {
+                this._log('debug', `Updated healthy usage stats for ${this._getDisplayName(provider.config)} (${providerType})`);
+                this._debouncedSave(providerType, this.selectionSaveDebounceTime, this.statsSaveMaxWaitTime);
+            }
         }
     }
 
@@ -2044,9 +2107,14 @@ export class ProviderPoolManager {
                 return v.toString(16);
             });
             
-            // 更新 provider 的 UUID
+            // 更新 provider 的 UUID 与索引
             provider.uuid = newUuid;
             provider.config.uuid = newUuid;
+            const typeIndex = this._providerIndex.get(providerType);
+            if (typeIndex) {
+                typeIndex.delete(oldUuid);
+                typeIndex.set(newUuid, provider);
+            }
             invalidateServiceAdapter(providerType, oldUuid);
             invalidateServiceAdapter(providerType, newUuid);
             
@@ -2464,21 +2532,32 @@ export class ProviderPoolManager {
     }
 
     /**
-     * 优化1: 添加防抖保存方法
+     * 优化1: 添加防抖保存方法（区分紧急状态变更与常规统计更新，大幅降低磁盘 I/O）
      * 延迟保存操作，避免频繁的文件 I/O
      * @private
      */
-    _debouncedSave(providerType, delay = this.saveDebounceTime) {
+    _debouncedSave(providerType, delay = this.saveDebounceTime, maxWait = null) {
+        if (this.disablePersistence) {
+            return;
+        }
         // 将待保存的 providerType 添加到集合中
         this.pendingSaves.add(providerType);
 
         const now = Date.now();
+        const isUrgent = delay <= this.saveDebounceTime;
+        if (isUrgent) {
+            this.hasUrgentPendingSave = true;
+        }
         if (!this.firstPendingAt) {
             this.firstPendingAt = now;
         }
 
-        // 持续高频更新时防抖会不断被推迟，这里设置最长等待上限，避免崩溃时丢失大量计数
-        const deadline = Math.min(now + delay, this.firstPendingAt + this.saveMaxWaitTime);
+        // 紧急状态变更（不健康/禁用/刷新等）最迟 saveMaxWaitTime (5s) 落盘；
+        // 仅含常规统计更新（lastUsed/usageCount）最迟 statsSaveMaxWaitTime (60s) 合并落盘，停服时 shutdown() 必刷。
+        const effectiveMaxWait = this.hasUrgentPendingSave
+            ? this.saveMaxWaitTime
+            : (maxWait ?? this.statsSaveMaxWaitTime);
+        const deadline = Math.min(now + delay, this.firstPendingAt + effectiveMaxWait);
 
         // 已有更早的定时器则保留；否则（含新的更紧急请求）重设为更早的时间点
         if (this.saveTimer && this.saveDeadline <= deadline) {
@@ -2492,6 +2571,7 @@ export class ProviderPoolManager {
         this.saveTimer = setTimeout(() => {
             this._flushPendingSaves();
         }, Math.max(0, deadline - now));
+        this.saveTimer.unref?.();
     }
     
     /**
@@ -2504,8 +2584,16 @@ export class ProviderPoolManager {
             clearTimeout(this.saveTimer);
             this.saveTimer = null;
         }
+        const wasUrgent = this.hasUrgentPendingSave;
         this.saveDeadline = 0;
         this.firstPendingAt = 0;
+        this.hasUrgentPendingSave = false;
+
+        // 防止未指定临时文件路径的单元测试意外覆写生产 configs/provider_pools.json
+        if (this.disablePersistence || this._blockDefaultTestFileWrite) {
+            this.pendingSaves.clear();
+            return;
+        }
 
         const filePath = this.globalConfig.PROVIDER_POOLS_FILE_PATH || 'configs/provider_pools.json';
         
@@ -2558,7 +2646,7 @@ export class ProviderPoolManager {
                 // 一次性写入文件（使用原子化写入）
                 await atomicWriteFile(filePath, JSON.stringify(currentPools, null, 2), { encoding: 'utf8', mode: 0o600 });
 
-                this._log('info', `configs/provider_pools.json updated successfully for types: ${typesToSave.join(', ')}`);
+                this._log(wasUrgent ? 'info' : 'debug', `configs/provider_pools.json updated successfully for types: ${typesToSave.join(', ')}`);
             } catch (error) {
                 this._log('error', `Failed to write provider_pools.json: ${error.message}`);
             }

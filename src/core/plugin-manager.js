@@ -76,6 +76,20 @@ class PluginManager {
         this.initialized = false;
         /** @type {Object} */
         this.config = null; // 存储服务器全局配置
+        // 热路径只读缓存（仅在插件注册/启停/销毁时失效，消除每请求/每流式块数组排序与拷贝）
+        this._enabledPluginsCache = null;
+        this._authPluginsCache = null;
+        this._middlewarePluginsCache = null;
+        this._streamChunkHooksCache = null;
+        this._staticPathsSetCache = null;
+    }
+
+    _invalidateCache() {
+        this._enabledPluginsCache = null;
+        this._authPluginsCache = null;
+        this._middlewarePluginsCache = null;
+        this._streamChunkHooksCache = null;
+        this._staticPathsSetCache = null;
     }
 
     /**
@@ -215,6 +229,7 @@ class PluginManager {
         const existing = this.plugins.get(plugin.name);
         if (existing && existing._placeholder) {
             this.plugins.set(plugin.name, plugin);
+            this._invalidateCache();
             logger.info(`[PluginManager] Replaced placeholder plugin: ${plugin.name} v${plugin.version || '1.0.0'}`);
             return;
         }
@@ -223,6 +238,7 @@ class PluginManager {
             return;
         }
         this.plugins.set(plugin.name, plugin);
+        this._invalidateCache();
         logger.info(`[PluginManager] Registered plugin: ${plugin.name} v${plugin.version || '1.0.0'}`);
     }
 
@@ -237,6 +253,7 @@ class PluginManager {
             _placeholder: true,
             _baseDir: baseDir
         });
+        this._invalidateCache();
         logger.info(`[PluginManager] Registered disabled plugin placeholder: ${name}`);
     }
 
@@ -269,6 +286,7 @@ class PluginManager {
             }
         }
         
+        this._invalidateCache();
         this.initialized = true;
     }
 
@@ -288,6 +306,7 @@ class PluginManager {
                 this.recordPluginError(plugin, 'destroy', error);
             }
         }
+        this._invalidateCache();
         this.initialized = false;
     }
 
@@ -302,12 +321,15 @@ class PluginManager {
     }
 
     /**
-     * 获取所有启用的插件（按优先级排序）
+     * 获取所有启用的插件（按优先级排序，带内存缓存）
      * 优先级数字越小越先执行，内置插件（_builtin: true）最后执行
      * @returns {Plugin[]}
      */
     getEnabledPlugins() {
-        return Array.from(this.plugins.values())
+        if (this._enabledPluginsCache) {
+            return this._enabledPluginsCache;
+        }
+        this._enabledPluginsCache = Array.from(this.plugins.values())
             .filter(p => p._enabled)
             .sort((a, b) => {
                 // 内置插件排在最后
@@ -320,26 +342,33 @@ class PluginManager {
                 const bPriority = b._priority || 100;
                 return aPriority - bPriority;
             });
+        return this._enabledPluginsCache;
     }
 
     /**
-     * 获取所有认证插件（按优先级排序）
+     * 获取所有认证插件（按优先级排序，带内存缓存）
      * @returns {Plugin[]}
      */
     getAuthPlugins() {
-        return this.getEnabledPlugins().filter(p =>
-            p.type === PLUGIN_TYPE.AUTH && typeof p.authenticate === 'function'
-        );
+        if (!this._authPluginsCache) {
+            this._authPluginsCache = this.getEnabledPlugins().filter(p =>
+                p.type === PLUGIN_TYPE.AUTH && typeof p.authenticate === 'function'
+            );
+        }
+        return this._authPluginsCache;
     }
 
     /**
-     * 获取所有普通中间件插件（按优先级排序）
+     * 获取所有普通中间件插件（按优先级排序，带内存缓存）
      * @returns {Plugin[]}
      */
     getMiddlewarePlugins() {
-        return this.getEnabledPlugins().filter(p =>
-            p.type !== PLUGIN_TYPE.AUTH && typeof p.middleware === 'function'
-        );
+        if (!this._middlewarePluginsCache) {
+            this._middlewarePluginsCache = this.getEnabledPlugins().filter(p =>
+                p.type !== PLUGIN_TYPE.AUTH && typeof p.middleware === 'function'
+            );
+        }
+        return this._middlewarePluginsCache;
     }
 
     /**
@@ -522,8 +551,15 @@ class PluginManager {
      * @returns {boolean}
      */
     isPluginStaticPath(path) {
-        const staticPaths = this.getStaticPaths();
-        return staticPaths.some(sp => path === sp || path === '/' + sp);
+        if (!this._staticPathsSetCache) {
+            const set = new Set();
+            for (const sp of this.getStaticPaths()) {
+                set.add(sp);
+                set.add(sp.startsWith('/') ? sp : '/' + sp);
+            }
+            this._staticPathsSetCache = set;
+        }
+        return this._staticPathsSetCache.has(path);
     }
 
     /**
@@ -550,21 +586,32 @@ class PluginManager {
      * @param {Object} payload 
      */
     executeFastStreamChunkHook(payload) {
-        const plugins = this.getEnabledPlugins();
-        for (let i = 0; i < plugins.length; i++) {
-            const plugin = plugins[i];
-            const hook = plugin.hooks?.onStreamChunk;
-            if (typeof hook === 'function') {
-                try {
-                    const res = hook(payload);
-                    if (res && typeof res.catch === 'function') {
-                        res.catch(err => {
-                            logger.warn(`[PluginManager] onStreamChunk async error in "${plugin.name}":`, err?.message || err);
-                        });
-                    }
-                } catch (err) {
-                    logger.warn(`[PluginManager] onStreamChunk error in "${plugin.name}":`, err?.message || err);
+        if (!this._streamChunkHooksCache) {
+            const hooks = [];
+            const plugins = this.getEnabledPlugins();
+            for (let i = 0; i < plugins.length; i++) {
+                const plugin = plugins[i];
+                const hook = plugin.hooks?.onStreamChunk;
+                if (typeof hook === 'function') {
+                    hooks.push({ name: plugin.name, hook });
                 }
+            }
+            this._streamChunkHooksCache = hooks;
+        }
+        const hooks = this._streamChunkHooksCache;
+        if (hooks.length === 0) return;
+
+        for (let i = 0; i < hooks.length; i++) {
+            const { name, hook } = hooks[i];
+            try {
+                const res = hook(payload);
+                if (res && typeof res.catch === 'function') {
+                    res.catch(err => {
+                        logger.warn(`[PluginManager] onStreamChunk async error in "${name}":`, err?.message || err);
+                    });
+                }
+            } catch (err) {
+                logger.warn(`[PluginManager] onStreamChunk error in "${name}":`, err?.message || err);
             }
         }
     }
@@ -617,6 +664,7 @@ class PluginManager {
 
         if (plugin._errorCount >= PLUGIN_MAX_ERROR_COUNT) {
             plugin._enabled = false;
+            this._invalidateCache();
             logger.error(`[PluginManager] Plugin "${plugin.name}" disabled after ${plugin._errorCount} consecutive errors`);
             auditSecurityEvent({
                 type: 'plugin_disabled',
@@ -681,11 +729,13 @@ class PluginManager {
             }
             plugin._enabled = true;
             plugin._errorCount = 0;
+            this._invalidateCache();
         } else {
             if (plugin._enabled && typeof plugin.destroy === 'function') {
                 await this.executePluginOperation(plugin, 'destroy', () => plugin.destroy());
             }
             plugin._enabled = false;
+            this._invalidateCache();
         }
     }
 
@@ -717,6 +767,7 @@ class PluginManager {
                 }
             }
             this.plugins.delete(name);
+            this._invalidateCache();
         }
         
         // 从配置中移除
@@ -772,6 +823,7 @@ class PluginManager {
                     }
                     plugin._enabled = true;
                     plugin._errorCount = 0;
+                    this._invalidateCache();
                     logger.info(`[PluginManager] Plugin ${plugin.name} loaded and initialized dynamically`);
                 }
                 

@@ -290,9 +290,8 @@ class TLSSidecar {
 
     _healthCheck() {
         return new Promise((resolve) => {
-            const req = http.get(`${this.baseUrl}/health`, { timeout: HEALTH_CHECK_TIMEOUT }, (res) => {
-                let body = '';
-                res.on('data', (chunk) => body += chunk);
+            const req = http.get(`${this.baseUrl}/health`, { agent: sidecarHttpAgent, timeout: HEALTH_CHECK_TIMEOUT }, (res) => {
+                res.resume();
                 res.on('end', () => {
                     resolve(res.statusCode === 200);
                 });
@@ -317,6 +316,7 @@ class TLSSidecar {
                 this.ready = true;
             }
         }, HEALTH_CHECK_INTERVAL);
+        this.healthCheckTimer.unref?.();
     }
 
     _stopHealthCheck() {

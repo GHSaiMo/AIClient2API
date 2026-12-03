@@ -194,7 +194,7 @@ export function createRequestHandler(config, providerPoolManager) {
                     if (modelProviderHeader) {
                         if (isRegisteredProvider(modelProviderHeader)) {
                             currentConfig.MODEL_PROVIDER = modelProviderHeader;
-                            logger.info(`[Config] MODEL_PROVIDER overridden by header to: ${currentConfig.MODEL_PROVIDER}`);
+                            logger.debug(`[Config] MODEL_PROVIDER overridden by header to: ${currentConfig.MODEL_PROVIDER}`);
                         } else {
                             logger.warn(`[Config] Provider ${modelProviderHeader} in header is not available.`);
                             handleError(res, { status: 400, message: `Provider ${modelProviderHeader} in header is not available.` }, currentConfig.MODEL_PROVIDER, null, req);
@@ -212,7 +212,7 @@ export function createRequestHandler(config, providerPoolManager) {
 
                         if (firstSegment && (isValidProvider || isAutoMode)) {
                             currentConfig.MODEL_PROVIDER = firstSegment;
-                            logger.info(`[Config] MODEL_PROVIDER overridden by path segment to: ${currentConfig.MODEL_PROVIDER}`);
+                            logger.debug(`[Config] MODEL_PROVIDER overridden by path segment to: ${currentConfig.MODEL_PROVIDER}`);
                             pathSegments.shift();
                             path = '/' + pathSegments.join('/');
                             requestUrl.pathname = path;
